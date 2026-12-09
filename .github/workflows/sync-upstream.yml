@@ -1,0 +1,42 @@
+name: Sync GitLab upstream
+
+# The upstream repository lives on GitLab; this fork mirrors its main here so
+# pull requests can be checked against it. Runs daily and on demand.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-gitlab-upstream
+  cancel-in-progress: true
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    env:
+      BRANCH: upstream/gitlab-main
+      UPSTREAM: https://gitlab.com/horizon-rust/horizon.git
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Mirror upstream main into ${{ env.BRANCH }}
+        run: |
+          set -eu
+          git fetch --no-tags "$UPSTREAM" main
+          remote=$(git rev-parse FETCH_HEAD)
+          local=$(git ls-remote --heads origin "refs/heads/$BRANCH" | cut -f1)
+          if [ "$remote" = "$local" ]; then
+            echo "Upstream main is unchanged ($remote)."
+            exit 0
+          fi
+          git push --force \
+            "https://x-access-token:$GITHUB_TOKEN@github.com/$GITHUB_REPOSITORY.git" \
+            "FETCH_HEAD:refs/heads/$BRANCH"
+          echo "Mirrored upstream main $remote into $BRANCH."

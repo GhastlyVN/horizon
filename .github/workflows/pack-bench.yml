@@ -52,7 +52,7 @@ jobs:
           BASE: ${{ inputs.base || 'main' }}
           SCALE: ${{ inputs.scale || '1' }}
         run: |
-          git fetch https://github.com/horizon-rust/horizon.git "$BASE"
+          git fetch https://gitlab.com/horizon-rust/horizon.git "$BASE"
           # Our runners keep the folder beside the checkout between jobs.
           git worktree remove --force ../base 2> /dev/null || rm -rf ../base
           git worktree prune

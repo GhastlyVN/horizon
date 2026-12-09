@@ -8,6 +8,20 @@ This repository holds the game and the launcher, plus the tools, tests and docs 
 The website (playhorizon.dev) is built in a separate repository from this one's README, `docs/api/` and roadmap. Anything
 else (videos, Discord and other community material) lives elsewhere.
 
+## Upstream
+
+The project's upstream repository is on [GitLab](https://gitlab.com/horizon-rust/horizon).
+This GitHub repository is a fork for working on GitHub; compare against upstream
+with:
+
+```sh
+git remote add upstream https://gitlab.com/horizon-rust/horizon.git
+git fetch upstream main
+```
+
+The *Sync GitLab upstream* workflow keeps `upstream/gitlab-main` here pointing at
+upstream's `main`.
+
 **Where to start: [playhorizon.dev/hub](https://playhorizon.dev/hub).** It shows what is being done now and next
 ([ROADMAP.md](ROADMAP.md) in the repository), the work board, good first tasks, and the forms to report a bug or
 suggest something. A pull request for a roadmap item carries its `roadmap:<id>` label; ideas go to the suggestion
