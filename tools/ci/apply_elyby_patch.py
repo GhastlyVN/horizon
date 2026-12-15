@@ -185,7 +185,7 @@ pub fn ely_profile_textures(profile: &serde_json::Value) -> Textures {
         "http://ely.by/minecraft/cloaks/",
         "https://ely.by/minecraft/cloaks/",
     ];
-    let Some((value, signature)) = parse_profile(profile).textures else {
+    let Some((value, _signature)) = parse_profile(profile).textures else {
         return Textures::default();
     };
     let allowed: Vec<&str> = TEXTURE_URIS
@@ -193,7 +193,8 @@ pub fn ely_profile_textures(profile: &serde_json::Value) -> Textures {
         .copied()
         .chain(ELY_TEXTURE_URIS)
         .collect();
-    let mut textures = unpack(&value, signature, &allowed);
+    // Ely.by signatures are not Mojang-services signatures; treat as unsigned.
+    let mut textures = unpack(&value, Signature::Unsigned, &allowed);
     textures.skin = textures.skin.map(|url| secure_ely_url(&url));
     textures.cape = textures.cape.map(|url| secure_ely_url(&url));
     textures.elytra = textures.elytra.map(|url| secure_ely_url(&url));
