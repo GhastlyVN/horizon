@@ -66,6 +66,15 @@ impl Launcher {
             ),
         };
         let status = player_status(&now);
+        // Ely.by skins live on Ely.by's own skins service, so the account card links to the
+        // page that manages them instead of pretending the offline skin panel applies.
+        let ely_skin_link = match &now {
+            Player::Microsoft(uuid) if account::is_ely_account(uuid) => Some(
+                ui::quiet("ely-manage-skin", tr("Manage your skin on ely.by"), 30., &t)
+                    .on_click(|_: &ClickEvent, _, cx| cx.open_url("https://ely.by/skins")),
+            ),
+            _ => None,
+        };
         let head = div()
             .flex_none()
             .size(px(80.))
@@ -104,7 +113,8 @@ impl Launcher {
                                 .line_height(px(21.))
                                 .child(status.1),
                         ),
-                ),
+                )
+                .children(ely_skin_link),
         );
 
         // The chips: each offline name, the game's own name, then the field.
