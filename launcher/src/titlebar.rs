@@ -22,7 +22,7 @@ pub fn draws_brand(window: &Window) -> bool {
 
 pub fn options() -> TitlebarOptions {
     TitlebarOptions {
-        title: Some("Horizon".into()),
+        title: Some("Horizon Nightly · Ely.by".into()),
         appears_transparent: DRAWN,
         ..Default::default()
     }
@@ -54,7 +54,8 @@ pub fn render(theme: &Theme, window: &Window) -> Option<Div> {
         .px(px(12.))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
         .child(mark(16., theme))
-        .child(blocks::pixel(13., FontWeight::MEDIUM).child("Horizon"));
+        .child(blocks::pixel(13., FontWeight::MEDIUM).child("Horizon Nightly"))
+        .child(blocks::pixel(11., FontWeight::MEDIUM).text_color(theme.ink_dim).child("Ely.by"));
 
     let mut bar = div()
         .flex()
@@ -394,7 +395,8 @@ mod windows {
             .px(px(12.))
             .window_control_area(WindowControlArea::Drag)
             .child(mark(16., theme))
-            .child(blocks::pixel(13., FontWeight::MEDIUM).child("Horizon"));
+            .child(blocks::pixel(13., FontWeight::MEDIUM).child("Horizon Nightly"))
+            .child(blocks::pixel(11., FontWeight::MEDIUM).text_color(theme.ink_dim).child("Ely.by"));
         Some(
             div()
                 .flex()
