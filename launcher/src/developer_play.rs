@@ -55,6 +55,7 @@ pub(crate) fn command(
         offline,
         env,
         recheck,
+        ..
     }) = pass
     {
         found.owner = Some(true);

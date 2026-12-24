@@ -2666,10 +2666,6 @@ impl Accounts {
             &account.uuid,
             &serde_json::to_string(secrets).map_err(|e| e.to_string())?,
         )?;
-        // The provider can change while the Minecraft UUID stays the same (for example,
-        // an Ely.by profile later signed in through Microsoft). Never keep a stale UI/provider
-        // classification after replacing the credential for this UUID.
-        ELY_KNOWN.lock().unwrap().retain(|(uuid, _)| uuid != &account.uuid);
         self.selected = Some(account.uuid.clone());
         match self.accounts.iter_mut().find(|a| a.uuid == account.uuid) {
             Some(a) => *a = account,
@@ -2708,7 +2704,6 @@ impl Accounts {
     pub fn remove(&mut self, store: &dyn SecretStore, uuid: &str) -> Result<(), String> {
         let _operation = session::lock(store)?;
         store.delete(uuid)?;
-        ELY_KNOWN.lock().unwrap().retain(|(known, _)| known != uuid);
         self.accounts.retain(|a| a.uuid != uuid);
         if self.selected.as_deref() == Some(uuid) {
             self.selected = None;
@@ -3120,8 +3115,8 @@ fn write_launch_session_file_if_current_within(
     let text = store
         .get(&account.uuid)?
         .ok_or_else(|| "The account was signed out while the game was starting.".to_string())?;
-    let current: Secrets = serde_json::from_str(&text)
-        .map_err(|_| "The saved sign-in is damaged.".to_string())?;
+    let current: Secrets =
+        serde_json::from_str(&text).map_err(|_| "The saved sign-in is damaged.".to_string())?;
     let expected = serde_json::to_string(secrets)
         .map_err(|_| "Could not validate the sign-in for this launch.".to_string())?;
     let actual = serde_json::to_string(&current)
@@ -3169,13 +3164,8 @@ fn accept_sign_in(
     }
     if let Some(expected) = expected {
         if expected.uuid != account.uuid {
-            let provider = if is_ely(secrets) {
-                "Ely.by"
-            } else {
-                "Microsoft"
-            };
             return Err(format!(
-                "Signed in as {} instead of {}. Use the {provider} account for {} and try again.",
+                "Signed in as {} instead of {}. Use the Microsoft account for {} and try again.",
                 account.name, expected.name, expected.name
             ));
         }
