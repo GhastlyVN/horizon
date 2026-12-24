@@ -279,9 +279,8 @@ fn windows_file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
     };
 
     let mut information = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    let succeeded = unsafe {
-        GetFileInformationByHandle(file.as_raw_handle() as _, information.as_mut_ptr())
-    };
+    let succeeded =
+        unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, information.as_mut_ptr()) };
     if succeeded == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -313,9 +312,9 @@ fn same_native_file(path: &Path, file: &File) -> io::Result<bool> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         let mut options = OpenOptions::new();
-        options.write(true).custom_flags(
-            windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
-        );
+        options
+            .write(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
         let current = options.open(path)?;
         let current_metadata = current.metadata()?;
         if !current_metadata.is_file() || metadata_is_reparse_point(&current_metadata) {
@@ -332,9 +331,7 @@ fn same_native_file(path: &Path, file: &File) -> io::Result<bool> {
 
 fn ensure_native_root(root: &Path) -> io::Result<()> {
     match fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.is_dir() && !metadata_is_reparse_point(&metadata) => {
-            Ok(())
-        }
+        Ok(metadata) if metadata.is_dir() && !metadata_is_reparse_point(&metadata) => Ok(()),
         Ok(_) => Err(native_path_error(root)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(root)?;
@@ -408,10 +405,7 @@ fn open_native_output(path: &Path) -> io::Result<File> {
 
     let file = options.open(path)?;
     let opened = file.metadata()?;
-    if !opened.is_file()
-        || metadata_is_reparse_point(&opened)
-        || !same_native_file(path, &file)?
-    {
+    if !opened.is_file() || metadata_is_reparse_point(&opened) || !same_native_file(path, &file)? {
         return Err(native_path_error(path));
     }
     file.set_len(0)?;

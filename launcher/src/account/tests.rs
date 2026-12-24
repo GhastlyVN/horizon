@@ -1827,7 +1827,8 @@ fn the_secrets_file_keeps_sign_ins_across_starts() {
         [
             "account-secrets.json",
             "account-secrets.key",
-            "account-secrets.lock"
+            "account-secrets.lock",
+            "account-session.lock"
         ]
     );
     // Signing the last account out removes the file.

@@ -1171,6 +1171,9 @@ pub(crate) mod tests {
             "id = 'a'\nname = 'a'\nversion = '1'\napi = '0.2'\n\ncapabilities = []\nnamespaces = []\n",
         )
         .unwrap();
+        fs::create_dir_all(work.join("resourcepacks/Look")).unwrap();
+        fs::write(work.join("resourcepacks/Look/pack.mcmeta"), b"{}").unwrap();
+        pipeline::write_json(&work.join("pack.json"), &Pack::default()).unwrap();
         let home = profile_home(&work);
         fs::create_dir_all(&home).unwrap();
         let victim = root.join("victim.txt");

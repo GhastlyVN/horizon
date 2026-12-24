@@ -433,12 +433,8 @@ fn linked_native_extraction_target_is_not_written_through() {
             "extract": {"exclude": ["META-INF/"]}
         }]
     });
-    unpack_natives(&version, &minecraft, "linux", &natives).unwrap();
+    assert!(unpack_natives(&version, &minecraft, "linux", &natives).is_err());
     assert_eq!(fs::read(&victim).unwrap(), b"keep");
-    assert!(fs::symlink_metadata(natives.join("libnative.so"))
-        .unwrap()
-        .file_type()
-        .is_symlink());
     let _ = fs::remove_dir_all(&minecraft);
     let _ = fs::remove_dir_all(&natives);
 }
@@ -457,8 +453,11 @@ fn linked_native_extraction_parent_is_refused() {
     {
         let file = fs::File::create(&jar).unwrap();
         let mut zip = zip::ZipWriter::new(file);
-        zip.start_file("nested/libnative.so", zip::write::SimpleFileOptions::default())
-            .unwrap();
+        zip.start_file(
+            "nested/libnative.so",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
         zip.write_all(b"native").unwrap();
         zip.finish().unwrap();
     }

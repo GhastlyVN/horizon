@@ -3493,11 +3493,13 @@ fn account_sessions_until(
         // the rotated refresh token is otherwise lost, and this partner would
         // silently stop being offered next launch.
         let after = serde_json::to_string(&secrets).ok();
+        let mut unsaved = false;
         if let (true, Some(text)) = (after != before, after) {
             if let Err(e) = keep_renewed(store, &uuid, &partner_name, &text) {
                 let said = unsaved_notice(&partner_name, &e.to_string());
                 log_line(format_args!("Horizon: {said}"));
                 note_unsaved(said);
+                unsaved = true;
             }
         }
         drop(operation);
@@ -3507,13 +3509,20 @@ fn account_sessions_until(
             });
             continue;
         };
-        match write_launch_session_file_if_current_within(
-            store,
-            dir,
-            &account,
-            &secrets,
-            Some(deadline.saturating_duration_since(Instant::now())),
-        ) {
+        // A renewal the store refused to keep can't match the stored copy, so it is
+        // handed over unchecked: the player was already told it wasn't saved.
+        let written = if unsaved {
+            write_launch_session_file(dir, &account, &secrets)
+        } else {
+            write_launch_session_file_if_current_within(
+                store,
+                dir,
+                &account,
+                &secrets,
+                Some(deadline.saturating_duration_since(Instant::now())),
+            )
+        };
+        match written {
             Ok(file) => {
                 list.push(json!({ "name": account.name, "uuid": account.uuid, "file": file }))
             }
