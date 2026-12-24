@@ -60,11 +60,13 @@ def patch_auth(path: Path) -> None:
         "fetch_account_status")
     text = replace_once(text,
         """fn join_server_once(session: &AuthSession, server_hash: &str) -> Result<(), JoinError> {
+    drop(WARMING.lock().unwrap_or_else(|e| e.into_inner()));
     let doc = discovery()?;""",
         """fn join_server_once(session: &AuthSession, server_hash: &str) -> Result<(), JoinError> {
     if session.elyby {
         return join_ely_server_once(session, server_hash);
     }
+    drop(WARMING.lock().unwrap_or_else(|e| e.into_inner()));
     let doc = discovery()?;""",
         "join_server_once")
     text = replace_once(text,
