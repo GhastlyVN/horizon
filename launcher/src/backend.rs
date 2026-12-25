@@ -515,15 +515,6 @@ fn read_bounded(from: impl Read, limit: u64) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-#[cfg(test)]
-mod body_limit_tests {
-    #[test]
-    fn a_body_over_the_limit_is_refused() {
-        assert_eq!(super::read_bounded(&b"1234"[..], 4).unwrap(), b"1234");
-        assert!(super::read_bounded(&b"12345"[..], 4).is_err());
-    }
-}
-
 pub(crate) fn get(url: &str) -> Result<ureq::Response, String> {
     get_unless_missing(url)?.ok_or_else(|| format!("{url} answered 404"))
 }
@@ -10345,3 +10336,12 @@ pub fn {f}("
 
 mod messages;
 pub use messages::{Msg, PlayFound};
+
+#[cfg(test)]
+mod body_limit_tests {
+    #[test]
+    fn a_body_over_the_limit_is_refused() {
+        assert_eq!(super::read_bounded(&b"1234"[..], 4).unwrap(), b"1234");
+        assert!(super::read_bounded(&b"12345"[..], 4).is_err());
+    }
+}
