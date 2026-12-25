@@ -344,6 +344,17 @@ fn fill(
         let Some(to) = target(home, &relative, java) else {
             continue;
         };
+        // A link anywhere below home would put the file outside the folder.
+        let linked = to.ancestors().take_while(|p| *p != home).any(|p| {
+            p.symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+        });
+        if linked {
+            return Err(format!(
+                "{}: refusing to import through a link",
+                to.display()
+            ));
+        }
         fs::create_dir_all(to.parent().expect("inside home")).map_err(|e| e.to_string())?;
         let mut out = fs::File::create(&to).map_err(|e| format!("{}: {e}", to.display()))?;
         // At most one byte past what is left: reading it means the archive holds more than `limit`.

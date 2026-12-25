@@ -1400,6 +1400,13 @@ pub fn install(home: &Path, found: &Resolved, packed: &Packed) -> Result<Origin,
         ));
     }
     fs::create_dir_all(home.join(INSTALLED)).map_err(|e| e.to_string())?;
+    // A link here would redirect the bundle outside the game folder.
+    if target
+        .symlink_metadata()
+        .is_ok_and(|m| !m.file_type().is_file())
+    {
+        return Err(format!("{}: not a regular file", target.display()));
+    }
     fs::copy(&packed.file, &target).map_err(|e| format!("{}: {e}", target.display()))?;
     let record = Origin {
         id: packed.id.clone(),

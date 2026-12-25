@@ -795,8 +795,14 @@ impl Launcher {
                 this.project_icons.urls.extend(found);
                 if let Ok(json) = serde_json::to_vec(&this.project_icons.urls) {
                     let file = project_icons_file();
-                    let _ = std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")));
-                    let _ = std::fs::write(file, json);
+                    // Never written through a link left in the cache's place.
+                    if !file
+                        .symlink_metadata()
+                        .is_ok_and(|m| !m.file_type().is_file())
+                    {
+                        let _ = std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")));
+                        let _ = std::fs::write(file, json);
+                    }
                 }
                 // A failed chunk's ids are asked again after the retry delay;
                 // the chunks that succeeded stay cached instead of being

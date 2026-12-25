@@ -330,11 +330,23 @@ pub fn log_path() -> PathBuf {
     root().join("build.log")
 }
 
+fn refuse_linked_log() -> Result<(), String> {
+    let path = log_path();
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| !m.file_type().is_file())
+    {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    Ok(())
+}
+
 /// Makes the build log fresh for a new attempt: its folder made, the last build's log
 /// emptied. The error says why it couldn't, so the Build log page can show it instead of
 /// the old file's contents.
 pub fn clear_log() -> Result<(), String> {
     fs::create_dir_all(root()).map_err(|e| e.to_string())?;
+    refuse_linked_log()?;
     fs::write(log_path(), "").map_err(|e| format!("{}: {e}", log_path().display()))
 }
 
@@ -353,6 +365,7 @@ pub fn begin_log() -> Result<bool, String> {
 /// command runs is still recorded.
 pub fn append_log(message: &str) -> Result<(), String> {
     fs::create_dir_all(root()).map_err(|e| format!("{}: {e}", root().display()))?;
+    refuse_linked_log()?;
     let mut log = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -837,6 +850,9 @@ fn is_revision(text: &str) -> bool {
 
 /// Appends `text` to the build log, the way a compiler warning reads.
 fn log_warning(text: &str) {
+    if refuse_linked_log().is_err() {
+        return;
+    }
     if let Ok(mut log) = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1601,6 +1617,7 @@ fn run_checked_inner(
     on_stdout: Option<impl FnOnce(std::process::ChildStdout) + Send>,
 ) -> Result<(), Ran> {
     let ran = |error: String| Ran { error };
+    refuse_linked_log().map_err(ran)?;
     let mut log = fs::OpenOptions::new()
         .create(true)
         .append(true)
