@@ -921,6 +921,86 @@ pub fn finish_sign_in_with_progress(
     Ok((account, Secrets::new(ms.refresh, mc)))
 }
 
+/// Ely.by tokens are kept with these prefixes, so none is ever taken for a Microsoft one.
+const ELY_ACCESS: &str = "elyby:";
+const ELY_REFRESH: &str = "elyby-refresh:";
+
+/// An Ely.by account is a name and skin to play with. It never owns the game: Play still needs a
+/// Microsoft account here that does.
+pub(crate) fn is_ely(secrets: &Secrets) -> bool {
+    secrets.minecraft_token.starts_with(ELY_ACCESS)
+}
+
+/// The token as its own service knows it.
+pub(crate) fn service_token(secrets: &Secrets) -> &str {
+    let token = &secrets.minecraft_token;
+    token.strip_prefix(ELY_ACCESS).unwrap_or(token)
+}
+
+fn ely_sign_in(tokens: crate::ely::Tokens) -> (Account, Secrets) {
+    let account = Account {
+        uuid: tokens.profile.uuid,
+        name: tokens.profile.name,
+        skin: Default::default(),
+        cape: Default::default(),
+    };
+    let secrets = Secrets {
+        refresh_token: format!("{ELY_REFRESH}{}", tokens.refresh_token.unwrap_or_default()),
+        sign_in_required: false,
+        minecraft_token: format!("{ELY_ACCESS}{}", tokens.access_token),
+        minecraft_expires_at: tokens.expires_at,
+        xuid: None,
+        owns: false,
+        owns_checked_at: 0,
+    };
+    (account, secrets)
+}
+
+/// Renews an Ely.by session when due. Never asks a Minecraft service.
+fn check_ely(account: &Account, mut secrets: Secrets, force: bool) -> Check {
+    if !force && secrets.minecraft_expires_at > now() + RENEW_BEFORE {
+        return Check::Trusted(account.clone(), secrets);
+    }
+    let refresh = secrets
+        .refresh_token
+        .strip_prefix(ELY_REFRESH)
+        .unwrap_or_default();
+    if refresh.is_empty() {
+        secrets.sign_in_required = true;
+        return Check::NoAnswer(SIGN_IN_AGAIN.into(), secrets);
+    }
+    match crate::ely::refresh(refresh) {
+        Ok(tokens) => {
+            let kept = tokens
+                .refresh_token
+                .clone()
+                .unwrap_or_else(|| refresh.to_owned());
+            let (mut renewed, mut new) = ely_sign_in(tokens);
+            // Another player's session must not take this account's place.
+            if renewed.uuid != account.uuid {
+                secrets.sign_in_required = true;
+                return Check::NoAnswer(SIGN_IN_AGAIN.into(), secrets);
+            }
+            new.refresh_token = format!("{ELY_REFRESH}{kept}");
+            renewed.skin = account.skin.clone();
+            renewed.cape = account.cape.clone();
+            Check::Trusted(renewed, new)
+        }
+        Err(crate::ely::RefreshError::Rejected(e)) => {
+            secrets.sign_in_required = true;
+            Check::NoAnswer(e, secrets)
+        }
+        Err(crate::ely::RefreshError::Unavailable(e)) => Check::NoAnswer(e, secrets),
+        // Keep the rotated token: the old one no longer works.
+        Err(crate::ely::RefreshError::UnavailableWithRefresh(e, rotated)) => {
+            if let Some(rotated) = rotated {
+                secrets.refresh_token = format!("{ELY_REFRESH}{rotated}");
+            }
+            Check::NoAnswer(e, secrets)
+        }
+    }
+}
+
 impl Secrets {
     /// A sign-in that just passed the ownership check.
     fn new(refresh_token: String, mc: Minecraft) -> Self {
@@ -1030,6 +1110,9 @@ fn check_with(
 ) -> Check {
     if secrets.sign_in_required {
         return Check::NoAnswer(SIGN_IN_AGAIN.into(), secrets);
+    }
+    if is_ely(&secrets) {
+        return check_ely(account, secrets, force);
     }
     let mut refreshed = false;
     if force || secrets.minecraft_expires_at <= now() + RENEW_BEFORE {
@@ -3038,8 +3121,8 @@ pub fn write_session_file(
     let body = json!({
         "name": account.name,
         "uuid": account.uuid,
-        "access_token": secrets.minecraft_token,
-        "user_type": "msa",
+        "access_token": service_token(secrets),
+        "user_type": if is_ely(secrets) { "elyby" } else { "msa" },
         "xuid": secrets.xuid,
     });
     if let Err(error) = std::io::Write::write_all(&mut file, body.to_string().as_bytes()) {
@@ -3209,7 +3292,61 @@ impl SignIn {
         Self::start_expected(Some(account))
     }
 
+    /// Signs in an Ely.by account with a code entered on Ely.by's page.
+    pub fn start_ely() -> Self {
+        Self::start_ely_expected(None)
+    }
+
+    fn start_ely_expected(expected: Option<Account>) -> Self {
+        use std::sync::atomic::Ordering;
+        let state = std::sync::Arc::new(Mutex::new(SignInState::Starting));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (thread_state, thread_cancel) = (state.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let set = |s| *thread_state.lock().unwrap_or_else(|e| e.into_inner()) = s;
+            let cancelled = || thread_cancel.load(Ordering::Relaxed);
+            let result = (|| {
+                if crate::backend::replaced_while_running() {
+                    return Err(MACOS_LAUNCHER_RESTART.into());
+                }
+                let code = crate::ely::device_code()?;
+                // The window and CLI only show the code and link; Ely.by's own code is polled.
+                set(SignInState::Code(DeviceCode {
+                    user_code: code.user_code.clone(),
+                    verification_uri: code.verification_uri.clone(),
+                    interval: code.interval,
+                    expires_at: code.expires_at,
+                    device_code: String::new(),
+                }));
+                let (account, secrets) =
+                    ely_sign_in(crate::ely::wait_for_device_code(&code, &cancelled)?);
+                let progress = |phase| set(SignInState::Working(phase));
+                progress(session::Phase::Queued);
+                let store = store();
+                let _operation = session::lock(store)?;
+                let mut accounts = Accounts::load();
+                accept_sign_in(
+                    &mut accounts,
+                    store,
+                    expected.as_ref(),
+                    account.clone(),
+                    &secrets,
+                    &cancelled,
+                    &progress,
+                )?;
+                accounts.save()?;
+                Ok(account)
+            })();
+            set(SignInState::Done(result));
+        });
+        Self { state, cancel }
+    }
+
     fn start_expected(expected: Option<Account>) -> Self {
+        let ely = |a: &Account| secrets_in(store(), &a.uuid).is_some_and(|s| is_ely(&s));
+        if expected.as_ref().is_some_and(ely) {
+            return Self::start_ely_expected(expected);
+        }
         use std::sync::atomic::Ordering;
         let state = std::sync::Arc::new(Mutex::new(SignInState::Starting));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3572,6 +3709,12 @@ fn java_player_with(
     };
     let (account, secrets) = pass
         .session
+        // Mojang's game takes Microsoft sessions only.
+        .map(|(a, s)| match is_ely(&s) {
+            true => Err("Java instances need a Microsoft account. Select one to play.".to_string()),
+            false => Ok((a, s)),
+        })
+        .transpose()?
         .or(pass.owner)
         .or_else(kept)
         .ok_or_else(|| NoOwner::default().to_string())?;

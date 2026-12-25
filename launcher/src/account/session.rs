@@ -97,7 +97,7 @@ impl Status {
         let state = match secrets {
             None => State::SignInRequired,
             Some(s) if s.sign_in_required => State::SignInRequired,
-            Some(s) if !s.owns => State::OwnershipRequired,
+            Some(s) if !s.owns && !super::is_ely(s) => State::OwnershipRequired,
             Some(s) if s.minecraft_expires_at <= now() + RENEW_BEFORE => State::NeedsRefresh,
             Some(_) => State::Ready,
         };
@@ -481,12 +481,18 @@ pub(super) fn join_server_with(
         }
         secrets
     };
+    let ely = super::is_ely(&secrets);
     let body = json!({
-        "accessToken": secrets.minecraft_token,
+        "accessToken": super::service_token(&secrets),
         "selectedProfile": account.uuid,
         "serverId": server_id,
     });
-    let url = format!("{session}/session/minecraft/join");
+    // An Ely.by token goes to Ely.by only.
+    let url = if ely {
+        "https://authserver.ely.by/session/join".to_string()
+    } else {
+        format!("{session}/session/minecraft/join")
+    };
     match send(
         request_to("POST", &url),
         Some(Body::Json(body)),

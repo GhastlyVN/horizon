@@ -8456,12 +8456,13 @@ pub fn {f}("
     }
 
     #[test]
-    fn new_versions_install_automatically_unless_turned_off() {
+    fn new_versions_wait_for_the_player_unless_turned_on() {
         // No settings file, an old one that never mentioned it, and 0.1.1's default `false`.
-        assert!(Settings::parse("").auto_install());
-        assert!(Settings::parse("{}").auto_install());
+        assert!(!Settings::parse("").auto_install());
+        assert!(!Settings::parse("{}").auto_install());
         assert!(
-            Settings::parse(r#"{"selected": "v2026.10.13", "auto_install": false}"#).auto_install()
+            !Settings::parse(r#"{"selected": "v2026.10.13", "auto_install": false}"#)
+                .auto_install()
         );
         assert!(Settings::parse(r#"{"install_new_versions": true}"#).auto_install());
         assert!(!Settings::parse(r#"{"install_new_versions": false}"#).auto_install());

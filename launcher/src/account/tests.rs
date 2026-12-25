@@ -4196,3 +4196,23 @@ fn unexpired_token_returning_401_is_refreshed_and_retried() {
         2
     );
 }
+
+#[test]
+fn an_ely_account_never_owns_the_game_and_keeps_its_own_token() {
+    let (account, secrets) = super::ely_sign_in(crate::ely::Tokens {
+        access_token: "abc".into(),
+        refresh_token: Some("r".into()),
+        expires_at: u64::MAX / 2,
+        profile: crate::ely::Profile {
+            uuid: "11111111111111111111111111111111".into(),
+            name: "Ely".into(),
+        },
+    });
+    assert!(super::is_ely(&secrets) && !secrets.owns);
+    assert_eq!(super::service_token(&secrets), "abc");
+    // A current token is used as kept; nothing is asked, and it still owns nothing.
+    match super::check_ely(&account, secrets, false) {
+        super::Check::Trusted(_, kept) => assert!(!kept.owns),
+        _ => panic!("expected the kept session"),
+    }
+}

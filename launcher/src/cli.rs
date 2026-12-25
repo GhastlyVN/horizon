@@ -130,6 +130,10 @@ enum AccountCmd {
         /// who plays stays the same
         #[arg(long = "for")]
         target: Option<String>,
+        /// Sign in an Ely.by account. Playing with it still needs a Microsoft account that owns
+        /// the game signed in here
+        #[arg(long, conflicts_with = "target")]
+        ely: bool,
     },
     /// Renew an account's session now, even when its access token is still fresh
     Refresh { who: String },
@@ -2269,7 +2273,9 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                 (Err(status), false) => return Err(status.message),
             }
         }
-        AccountCmd::SignIn { target: Some(who) } => {
+        AccountCmd::SignIn {
+            target: Some(who), ..
+        } => {
             let a = find(&accounts, &who)?;
             let sign_in = account::SignIn::start_for(a.clone());
             let mut shown = false;
@@ -2301,12 +2307,15 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                 println!("Signed in as {} again.", signed_in.name);
             }
         }
-        AccountCmd::SignIn { target: None } => {
+        AccountCmd::SignIn { target: None, ely } => {
             // Through `SignIn` like the targeted path: it reloads the accounts
             // under the account lock when the browser approves, so accounts
             // signed in/out or selected meanwhile (GUI, another CLI) survive.
             // Adding to the copy loaded at entry here would save it stale.
-            let sign_in = account::SignIn::start();
+            let sign_in = match ely {
+                true => account::SignIn::start_ely(),
+                false => account::SignIn::start(),
+            };
             let mut shown = false;
             let signed_in = loop {
                 match sign_in.state() {

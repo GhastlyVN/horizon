@@ -454,7 +454,7 @@ impl Launcher {
             .is_some_and(|i| i.channel == horizon_launcher::instances::Channel::Stable);
         // A Stable instance follows the newest stable build, not each Nightly.
         let stable_update = self.stable_update(tag);
-        let update = if stable {
+        let offered = if stable {
             stable_update.as_ref().map(|r| r.tag.clone())
         } else {
             self.updates
@@ -463,6 +463,9 @@ impl Launcher {
                 .filter(|_| follows && !tag.is_empty())
                 .map(|r| r.tag.clone())
         };
+        // An installed version stays playable: the button turns into Update only when there is
+        // nothing to play yet. The newer one is still installed from Versions.
+        let update = offered.filter(|_| !self.installed.iter().any(|t| t == tag));
         let installing = update
             .as_ref()
             .and_then(|u| self.installing.as_ref().filter(|(t, _)| t == u))

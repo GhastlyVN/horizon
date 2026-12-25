@@ -185,6 +185,23 @@ impl Launcher {
                     .child(note),
             )
             .children(button)
+            // Beside Microsoft, not after it: either can be added first.
+            .when(adds, |d| {
+                d.child(
+                    keyboard(
+                        ui::text(13., FontWeight::SEMIBOLD, ink::FULL)
+                            .id("glass-sign-in-ely")
+                            .mt(px(12.))
+                            .cursor_pointer()
+                            .child("Ely.by"),
+                        &t,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.start_ely_sign_in();
+                        cx.notify();
+                    })),
+                )
+            })
             .when(configured, |d| {
                 d.child(
                     ui::text(12., FontWeight::NORMAL, 0.45)

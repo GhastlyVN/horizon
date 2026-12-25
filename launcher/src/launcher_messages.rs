@@ -404,11 +404,11 @@ impl Launcher {
                     if self.held.unknown() {
                         self.check_held();
                     }
-                    if self.settings.auto_install() {
+                    // Updates are offered, never pushed: a newer launcher waits for its button,
+                    // and a newer game installs by itself only when asked to, or when there is
+                    // no game yet. Skipping one is just playing on.
+                    if self.settings.auto_install() || self.installed.is_empty() {
                         self.install_update();
-                    }
-                    if let Some(release) = self.updates.launcher.clone() {
-                        self.update_launcher(release);
                     }
                 }
                 Msg::Updates(Err(e)) => {
