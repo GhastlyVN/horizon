@@ -858,6 +858,7 @@ fn menus() -> Vec<Menu> {
 mod startup;
 
 fn main() {
+    horizon_launcher::env_secrets::take();
     startup::run();
 }
 

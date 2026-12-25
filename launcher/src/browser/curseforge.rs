@@ -59,7 +59,7 @@ impl CurseForge {
     /// The source, when a key exists; else None and CurseForge isn't offered.
     pub fn from_env() -> Option<Self> {
         key(
-            std::env::var("HORIZON_CURSEFORGE_API_KEY").ok(),
+            crate::env_secrets::get("HORIZON_CURSEFORGE_API_KEY"),
             option_env!("HORIZON_CURSEFORGE_API_KEY"),
         )
         .map(|key| Self { key })

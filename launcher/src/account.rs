@@ -1792,7 +1792,8 @@ fn read_pieces(items: &dyn Items, key: &str) -> Result<Option<String>, String> {
 #[cfg(any(target_os = "windows", test))]
 fn set_pieces(items: &dyn Items, key: &str, secret: &str) -> Result<(), String> {
     let _items = lock_items();
-    let before = read_pieces(items, key).ok().flatten();
+    // Without the old value, a partial write cannot be rolled back safely.
+    let before = read_pieces(items, key)?;
     let pieces = split_secret(secret);
     for (n, piece) in pieces.iter().enumerate() {
         if let Err(e) = items.write(&piece_key(key, n), piece) {
@@ -2681,7 +2682,7 @@ impl Accounts {
         self.selected()
             .into_iter()
             .chain(self.accounts.iter().filter(|a| Some(*a) != self.selected()))
-            .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
+            .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns && !s.sign_in_required))
     }
 
     /// Plays as the signed-in account `uuid`.

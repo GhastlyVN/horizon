@@ -523,9 +523,8 @@ pub(crate) fn get_unless_missing(url: &str) -> Result<Option<ureq::Response>, St
         }
         let mut request = agent(&current).get(&current);
         // CI runners share addresses and hit GitHub's anonymous rate limit; they pass their own token.
-        if let Some(token) = std::env::var("HORIZON_GITHUB_TOKEN")
-            .ok()
-            .filter(|t| !t.is_empty())
+        if let Some(token) =
+            crate::env_secrets::get("HORIZON_GITHUB_TOKEN").filter(|t| !t.is_empty())
         {
             if current.starts_with("https://api.github.com/") {
                 request = request.set("Authorization", &format!("Bearer {token}"));
