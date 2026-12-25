@@ -65,6 +65,7 @@ pub mod servers;
 pub mod setup_args;
 pub mod shop;
 pub mod shortcut;
+pub mod single_window;
 pub mod sources;
 pub mod tailscale;
 pub mod telemetry;

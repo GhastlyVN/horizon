@@ -124,9 +124,21 @@ fn run_launcher() {
     let setup_window = horizon_launcher::installer::window_mode();
     #[cfg(not(windows))]
     let setup_window: Option<horizon_launcher::setup_args::Mode> = None;
+    // Held until the launcher exits.
+    let mut _window_lock = None;
     if setup_window.is_none() {
         if let Some(code) = cli::run() {
             std::process::exit(code);
+        }
+        match horizon_launcher::single_window::acquire(
+            &horizon_launcher::backend::data_dir(),
+            std::time::Duration::from_secs(10),
+        ) {
+            Ok(lock) => _window_lock = lock,
+            Err(horizon_launcher::single_window::AlreadyOpen) => {
+                eprintln!("{}", trf("The launcher is already open.", &[]));
+                std::process::exit(1);
+            }
         }
         // No subcommand, even with global flags: this is a desktop launch. CLI operations
         // opt in separately so reading the log never appends to it.

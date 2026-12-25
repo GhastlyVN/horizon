@@ -1001,6 +1001,7 @@
   "The launcher closes while your data is copied and verified, then reopens. Old folders are kept and still use disk space until you verify the move and remove them yourself.": "Trình khởi chạy sẽ đóng trong khi dữ liệu của bạn được sao chép và xác minh, rồi mở lại. Các thư mục cũ được giữ lại và vẫn chiếm dung lượng cho đến khi bạn xác minh việc chuyển và tự xóa chúng.",
   "The launcher goes down when the game starts, and comes back when it closes.": "Trình khởi chạy ngừng hoạt động khi trò chơi bắt đầu và quay trở lại khi trò chơi đóng.",
   "The launcher hides when the game starts, and comes back when it closes.": "Trình khởi chạy ẩn khi trò chơi bắt đầu và quay lại khi trò chơi đóng.",
+  "The launcher is already open.": "Launcher đang mở rồi.",
   "The launcher stays open while you play.": "Trình khởi chạy vẫn mở trong khi bạn chơi.",
   "The prebuilt game couldn't be downloaded ({why}). Try again.": "The prebuilt game couldn't be downloaded ({why}). Try again.",
   "The prebuilt game for {revision} was made for another build ({commit}, {target}, {side}, {rustc}).": "The prebuilt game for {revision} was made for another build ({commit}, {target}, {side}, {rustc}).",
