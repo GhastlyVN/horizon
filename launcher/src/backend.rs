@@ -848,15 +848,14 @@ fn game_releases_with(
     out
 }
 
-/// Whether this launcher may replace itself. The signed releases list names upstream's launchers,
-/// which would take the place of this fork's, so only upstream's own tests leave it on until the
-/// fork has an update source and signing keys of its own.
-const SELF_UPDATE: bool = cfg!(test);
+/// Where launcher updates come from. Outside upstream's own tests they are this fork's releases
+/// ([`crate::fork_update`]), never upstream's signed list, which would replace the fork.
+const UPSTREAM_UPDATES: bool = cfg!(test);
 
 /// The launcher releases in `list`.
 fn launcher_releases_in(list: &horizon_release_sign::dist::Releases) -> Vec<Release> {
-    if !SELF_UPDATE {
-        return Vec::new();
+    if !UPSTREAM_UPDATES {
+        return crate::fork_update::releases(launcher_asset()).unwrap_or_default();
     }
     parse_releases(list, launcher_asset(), is_launcher_tag)
 }
@@ -982,7 +981,13 @@ pub fn links() -> Links {
         .ok()
         .and_then(|snapshot| snapshot.releases().ok().map(|r| r.links.clone()))
         .filter(serde_json::Value::is_object)
-        .map_or_else(Links::default, |links| Links::parse(&links.to_string()))
+        .map_or_else(Links::default, |links| {
+            let mut links = Links::parse(&links.to_string());
+            if !UPSTREAM_UPDATES {
+                links.min_launcher = None;
+            }
+            links
+        })
 }
 
 /// The launcher's data folder; `HORIZON_LAUNCHER_HOME` overrides it (for tests and scripts).
@@ -5188,9 +5193,6 @@ pub fn self_update(release: &Release, progress: impl Fn(f32)) -> Result<(), Stri
 /// stage folder that no other launcher writes to. None when the file there already is that release
 /// or a newer one.
 pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<Staged>, String> {
-    if !SELF_UPDATE {
-        return Err("This build does not update itself. Download a new version by hand.".into());
-    }
     let target = launcher_version(&release.tag).unwrap_or("0");
     if installed_launcher_version(&update_target())
         .is_some_and(|v| v != VERSION && compare_launcher_versions(&v, target).is_ge())
@@ -5198,8 +5200,11 @@ pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<
         return Ok(None);
     }
     let asset = launcher_asset().unwrap_or_default();
-    let (pinned, proof) =
-        launcher_pinned(&crate::dist::snapshot()?, &release.tag, &own_tag(), asset)?;
+    let (pinned, proof) = if UPSTREAM_UPDATES {
+        launcher_pinned(&crate::dist::snapshot()?, &release.tag, &own_tag(), asset)?
+    } else {
+        crate::fork_update::pinned(&release.tag, &own_tag(), asset)?
+    };
     let work = update_work_dir();
     remove_abandoned_stages(&work, std::time::SystemTime::now(), process_alive);
     let stage = new_stage_folder(&work)?;
@@ -5269,6 +5274,10 @@ pub(crate) fn offered_stage(
     staged: &Staged,
     own: &str,
 ) -> Result<Staged, String> {
+    if !UPSTREAM_UPDATES {
+        let asset = launcher_asset().unwrap_or_default();
+        return crate::fork_update::offered_stage(work, staged, own, asset);
+    }
     let stage = stage_folder(work, &staged.payload).ok_or_else(|| {
         format!(
             "{} is not a launcher update this launcher downloaded.",

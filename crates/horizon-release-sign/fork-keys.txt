@@ -1,0 +1,2 @@
+# The GhastlyVN/horizon fork's signing key: the only one its launcher updates itself with.
+9Cc/GAOZsMlocIwykn4s/JxLAuzLkRU84pArMGuSbk4=

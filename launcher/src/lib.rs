@@ -17,6 +17,7 @@ pub mod downloads;
 pub mod effects;
 pub mod env_secrets;
 pub mod export;
+mod fork_update;
 #[cfg(unix)]
 pub mod game_app;
 pub mod game_log;
