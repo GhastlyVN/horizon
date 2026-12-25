@@ -187,9 +187,7 @@ fn session_skin(
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    if std::fs::create_dir_all(cache).is_ok() {
-        let _ = std::fs::write(&file, &url);
-    }
+    write_cache(&file, url.as_bytes());
     (!url.is_empty()).then_some(url)
 }
 
@@ -220,15 +218,42 @@ fn profile_face_with(
             }
             if let Some(png) = fetch(&url) {
                 if let Some(face) = profile_pixels(&png) {
-                    if std::fs::create_dir_all(cache).is_ok() {
-                        let _ = std::fs::write(file, png);
-                    }
+                    write_cache(&file, &png);
                     return Some(face);
                 }
             }
         }
     }
     default_face(resources, &account.uuid)
+}
+
+/// Keeps a download in the cache, never writing through a link left there.
+fn write_cache(path: &std::path::Path, bytes: &[u8]) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file()) {
+        return;
+    }
+    if path
+        .parent()
+        .is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+    {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod link_tests {
+    #[test]
+    fn a_linked_cache_file_is_not_written_through() {
+        let dir = std::env::temp_dir().join(format!("horizon-head-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("head.png")).unwrap();
+        super::write_cache(&dir.join("head.png"), b"new");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]
