@@ -848,8 +848,16 @@ fn game_releases_with(
     out
 }
 
+/// Whether this launcher may replace itself. The signed releases list names upstream's launchers,
+/// which would take the place of this fork's, so only upstream's own tests leave it on until the
+/// fork has an update source and signing keys of its own.
+const SELF_UPDATE: bool = cfg!(test);
+
 /// The launcher releases in `list`.
 fn launcher_releases_in(list: &horizon_release_sign::dist::Releases) -> Vec<Release> {
+    if !SELF_UPDATE {
+        return Vec::new();
+    }
     parse_releases(list, launcher_asset(), is_launcher_tag)
 }
 
@@ -5180,6 +5188,9 @@ pub fn self_update(release: &Release, progress: impl Fn(f32)) -> Result<(), Stri
 /// stage folder that no other launcher writes to. None when the file there already is that release
 /// or a newer one.
 pub fn stage_update(release: &Release, progress: impl Fn(f32)) -> Result<Option<Staged>, String> {
+    if !SELF_UPDATE {
+        return Err("This build does not update itself. Download a new version by hand.".into());
+    }
     let target = launcher_version(&release.tag).unwrap_or("0");
     if installed_launcher_version(&update_target())
         .is_some_and(|v| v != VERSION && compare_launcher_versions(&v, target).is_ge())
