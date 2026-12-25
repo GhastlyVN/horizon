@@ -498,12 +498,30 @@ pub(crate) fn agent(url: &str) -> ureq::Agent {
 
 /// A file's body, from the network as the launcher reaches it.
 pub fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
+    read_bounded(get(url)?.into_reader(), MAX_BODY).map_err(|e| format!("{url}: {e}"))
+}
+
+/// Far above any list the launcher reads whole, far below what would exhaust memory.
+const MAX_BODY: u64 = 64 << 20;
+
+fn read_bounded(from: impl Read, limit: u64) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
-    get(url)?
-        .into_reader()
+    from.take(limit + 1)
         .read_to_end(&mut body)
         .map_err(|e| e.to_string())?;
+    if body.len() as u64 > limit {
+        return Err(format!("the answer is over {limit} bytes"));
+    }
     Ok(body)
+}
+
+#[cfg(test)]
+mod body_limit_tests {
+    #[test]
+    fn a_body_over_the_limit_is_refused() {
+        assert_eq!(super::read_bounded(&b"1234"[..], 4).unwrap(), b"1234");
+        assert!(super::read_bounded(&b"12345"[..], 4).is_err());
+    }
 }
 
 pub(crate) fn get(url: &str) -> Result<ureq::Response, String> {
