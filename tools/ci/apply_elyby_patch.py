@@ -311,6 +311,67 @@ pub fn ely_textures_response(payload: &serde_json::Value) -> Textures {
         "Ely.by raw skin test")
     if "pub fn ely_profile_textures" not in text or "pub fn ely_textures_response" not in text:
         raise SystemExit("skins.rs: Ely.by patch validation failed")
+    # Other players' textures, as the server sends them: also Ely.by's, always fetched over HTTPS.
+    text = replace_once(
+        text,
+        "        return unpack(value, signature, texture_uris());\n",
+        "        return unpack_player(value, signature);\n",
+        "other players' textures, uncached",
+    )
+    text = replace_once(
+        text,
+        "    let textures = unpack(value, signature, texture_uris());\n",
+        "    let textures = unpack_player(value, signature);\n",
+        "other players' textures, cached",
+    )
+    text = replace_once(
+        text,
+        "/// The skin URL of a ",
+        """fn unpack_player(value: &str, signature: Signature) -> Textures {
+    let allowed: Vec<String> = texture_uris()
+        .iter()
+        .cloned()
+        .chain(["http", "https"].into_iter().flat_map(|scheme| {
+            ["storage/skins", "storage/cloaks", "minecraft/skins", "minecraft/cloaks"]
+                .map(|path| format!("{scheme}://ely.by/{path}/"))
+        }))
+        .collect();
+    let mut textures = unpack(value, signature, &allowed);
+    for url in [&mut textures.skin, &mut textures.cape, &mut textures.elytra] {
+        if let Some(url) = url {
+            if let Some(rest) = url.strip_prefix("http://ely.by/") {
+                *url = format!("https://ely.by/{rest}");
+            }
+        }
+    }
+    textures
+}
+
+#[cfg(test)]
+mod ely_other_player_tests {
+    use super::{Signature, Textures, unpack_known};
+    use base64::Engine;
+
+    fn textures_of(url: &str) -> Textures {
+        let body = format!(r#"{{"textures":{{"SKIN":{{"url":"{url}"}}}}}}"#);
+        let value = base64::engine::general_purpose::STANDARD.encode(body);
+        unpack_known(&value, Signature::Unsigned)
+    }
+
+    #[test]
+    fn ely_other_players_get_their_skin_over_https() {
+        assert_eq!(
+            textures_of("http://ely.by/storage/skins/a.png").skin.as_deref(),
+            Some("https://ely.by/storage/skins/a.png")
+        );
+        assert_eq!(textures_of("https://ely.by.evil.invalid/storage/skins/a.png"), Textures::default());
+        assert_eq!(textures_of("https://ely.by/other/a.png"), Textures::default());
+    }
+}
+
+/// The skin URL of a """,
+        "other players' Ely.by textures",
+    )
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
