@@ -392,13 +392,13 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Holds the signing key and write access, on a fresh runner that never ran upstream code.
-  publish:
+  # Holds the signing key, on a fresh runner that never compiles anything.
+  sign:
     needs: [detect, build]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
     defaults:
       run:
         shell: bash
@@ -421,15 +421,59 @@ jobs:
           set -euo pipefail
           bash tools/ci/sign_release.sh elyby-nightly dist/horizon-windows-x64.zip
 
-      # Compiling starts only after signing, so no build script shares a runner with the key first.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elyby-nightly-signed
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Compiles the verifier, so it gets neither the key nor write access.
+  verify:
+    needs: [detect, build, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.fork_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: elyby-nightly-signed
+          path: dist
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Verify the signatures exactly as the launcher does
+        env:
+          NIGHTLY_VERSION: ${{ needs.detect.outputs.version }}
         run: |
           set -euo pipefail
           cargo run --locked --quiet -p horizon-release-sign -- verify --tag elyby-nightly dist
           cargo run --locked --quiet -p horizon-release-sign -- verify \
             --tag elyby-nightly --nightly-version "$NIGHTLY_VERSION" dist
+
+  # Holds write access, and only runs git and gh.
+  publish:
+    needs: [detect, build, sign, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.fork_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: elyby-nightly-signed
+          path: dist
 
       - name: Publish the dated Nightly and move the current channel tag
         env:
@@ -461,8 +505,12 @@ jobs:
             --title "$TITLE" --notes-file "$dist/nightly-notes.md" \
             "$dist/horizon-windows-x64.zip" "$dist/SHA256SUMS" "$dist/SHA256SUMS.sig" "$dist/SHA256SUMS.v2.sig"
 
-          gh release delete elyby-nightly --yes --cleanup-tag 2>/dev/null || true
-          gh release create elyby-nightly --prerelease --latest=false --target "$fork_sha" \
+          # Upload the whole replacement as a draft first: a failed upload leaves the channel intact.
+          gh release delete elyby-nightly-staging --yes 2>/dev/null || true
+          gh release create elyby-nightly-staging --draft --prerelease --latest=false --target "$fork_sha" \
             --title "$TITLE" --notes-file "$dist/nightly-notes.md" \
             "$dist/horizon-windows-x64.zip" "$dist/SHA256SUMS" "$dist/SHA256SUMS.sig" "$dist/SHA256SUMS.v2.sig"
+          gh release delete elyby-nightly --yes --cleanup-tag 2>/dev/null || true
+          gh release edit elyby-nightly-staging --tag elyby-nightly --target "$fork_sha" \
+            --draft=false --prerelease --latest=false
           echo "Published $VERSION from upstream source $UPSTREAM_SHA with Ely.by patch $fork_sha" >> "$GITHUB_STEP_SUMMARY"
