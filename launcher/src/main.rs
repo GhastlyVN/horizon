@@ -105,6 +105,7 @@ mod test_lock;
 mod theme;
 mod themes_page;
 mod titlebar;
+mod update_popup;
 mod wardrobe_page;
 mod welcome;
 mod while_playing;

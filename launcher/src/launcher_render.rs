@@ -406,7 +406,12 @@ impl Render for Launcher {
         if self.asking_owner() {
             root = root.child(self.owner_screen(cx));
         }
-        root = root.children(self.held_dialog(window, cx));
+        let held = self.held_dialog(window, cx);
+        // One question at a time.
+        if held.is_none() && !self.welcoming() && !self.asking_consent() {
+            root = root.children(self.update_popup(cx));
+        }
+        root = root.children(held);
         root = root.children(self.build_import_consent(window, cx));
         root = root.children(self.toast_float());
         let launcher = div()

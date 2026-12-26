@@ -1089,7 +1089,7 @@ impl Launcher {
             )
         });
         // Subtle Sponsor link in the top bar so it stays accessible without cluttering Versions.
-        let sponsor = (!self.links.sponsor.is_empty()).then(|| {
+        let sponsor = (partner::SHOW_ADS && !self.links.sponsor.is_empty()).then(|| {
             let url = self.links.sponsor.clone();
             let sp_id = SharedString::from("topbar-sponsor");
             keyboard(

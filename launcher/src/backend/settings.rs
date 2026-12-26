@@ -77,7 +77,10 @@ pub struct Settings {
     pub instance: Option<String>,
     pub minecraft_dir: Option<PathBuf>,
     pub server_dir: Option<PathBuf>,
-    /// Unset means on: only a player who turned it off has `false` here. 0.1.1 wrote its
+    /// Versions the player answered "Later" to in the update popup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_updates: Vec<String>,
+    /// Unset means off: the popup asks. 0.1.1 wrote its
     /// `auto_install` (off by default) for everyone, so this is a new key and that one is ignored.
     #[serde(default)]
     pub install_new_versions: Option<bool>,
@@ -598,6 +601,7 @@ impl Settings {
             drop_bad::<std::path::PathBuf>(fields, "minecraft_dir");
             drop_bad::<std::path::PathBuf>(fields, "server_dir");
             drop_bad::<Option<bool>>(fields, "install_new_versions");
+            drop_bad::<Vec<String>>(fields, "dismissed_updates");
             drop_bad::<Option<bool>>(fields, "prune_old_versions");
             drop_bad::<bool>(fields, "show_outdated_versions");
             drop_bad::<Option<usize>>(fields, "keep_versions");
@@ -666,7 +670,7 @@ impl Settings {
     }
     /// Whether new Horizon versions are installed automatically.
     pub fn auto_install(&self) -> bool {
-        self.install_new_versions.unwrap_or(true)
+        self.install_new_versions.unwrap_or(false)
     }
     /// Whether old versions are deleted after an install.
     pub fn auto_prune(&self) -> bool {

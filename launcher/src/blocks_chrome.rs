@@ -97,7 +97,7 @@ impl Launcher {
         }));
         // Direct-launch button for Official Horizon SMP (hidden when official_server is empty).
         let has_build_log = self.native_log.available;
-        let has_sponsor = !self.links.sponsor.is_empty();
+        let has_sponsor = partner::SHOW_ADS && !self.links.sponsor.is_empty();
         let signed_out = self.accounts.selected().is_none();
         let smp = self.official_smp_address().map(|addr| {
             let addr = addr.to_owned();

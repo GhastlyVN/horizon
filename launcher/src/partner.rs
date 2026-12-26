@@ -6,6 +6,9 @@ use crate::theme::Theme;
 use gpui::{div, img, prelude::*, px, ClickEvent, Div, Image, ImageFormat, Stateful};
 use std::sync::{Arc, LazyLock};
 
+/// This fork shows no advertising.
+pub const SHOW_ADS: bool = false;
+
 pub const URL: &str = horizon_addresses::HOSTING_PARTNER;
 
 /// How long the launcher runs, counted over every start, before a "Hide" shows beside the partner

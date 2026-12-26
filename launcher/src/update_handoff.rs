@@ -126,7 +126,10 @@ fn close_with(staged: Option<Staged>, installs: bool) -> Close {
 /// start, as one that fails is ([`take_failure`]).
 pub fn on_close() {
     let staged = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-    match close_with(staged, installs_on_close()) {
+    let put_off = staged
+        .as_ref()
+        .is_some_and(|s| backend::Settings::load().dismissed_updates.contains(&s.tag));
+    match close_with(staged, installs_on_close() && !put_off) {
         Close::Nothing => {}
         Close::Drop(staged) => backend::remove_stage(&backend::update_work_dir(), &staged.payload),
         Close::Install(staged) => {
