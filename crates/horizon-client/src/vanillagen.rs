@@ -2,7 +2,7 @@
 //! aquifers, surface rules, carvers and placed features) to chunk streaming.
 use crate::{
     biome::Biomes,
-    chunk::{BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ColumnLayout, Section},
+    chunk::{BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ColumnLayout, Section, block_strategy},
     save::SavedProto,
     streaming::{ChunkGenerator, LodSampler, Proto},
 };
@@ -25,7 +25,7 @@ use {
             },
             overrides::WorldgenOverrides,
             structure::legacy::PieceRandom,
-            terrain::PreLightChunkStage,
+            terrain::{PackedSection, PreLightChunkStage},
         },
     },
 };
@@ -635,17 +635,38 @@ impl VanillaTerrain {
         let mut out = Chunk::with_layout(pos.x, pos.z, self.layout());
         let (bx, bz) = (pos.x * 16, pos.z * 16);
         let (lo, hi) = Self::generated_range(chunk, &out);
-        let mut values = Box::new([0u32; 4096]);
+        let mut unpacked = None;
         for si in 0..out.sections.len() as i32 {
             let base = out.min_y() + si * 16;
             if base + 16 <= lo || base >= hi {
                 continue;
             }
+            let whole = base >= lo && base + 16 <= hi;
+            if let Some(section) = whole.then(|| chunk.terrain.packed_section(base)).flatten() {
+                let blocks = match section {
+                    PackedSection::Uniform(state) => {
+                        PalettedContainer::new(block_strategy(), state.0)
+                    }
+                    PackedSection::U4 { words, states } => {
+                        let mut palette = [0; 16];
+                        for (value, state) in palette.iter_mut().zip(states) {
+                            *value = state.0;
+                        }
+                        let palette = &palette[..states.len().min(16)];
+                        PalettedContainer::from_u4(block_strategy(), words, palette)
+                    }
+                };
+                if blocks.single_value() != Some(0) {
+                    Arc::make_mut(&mut out.sections[si as usize]).blocks = blocks;
+                }
+                continue;
+            }
+            let values = unpacked.get_or_insert_with(|| Box::new([0u32; 4096]));
             let mut any = false;
             // A whole generated section is read in one pass (it runs on the
             // server thread for every light view); a partly generated one
             // block by block.
-            if base >= lo && base + 16 <= hi && chunk.terrain.section_states(base, &mut values) {
+            if whole && chunk.terrain.section_states(base, values) {
                 any = values.iter().any(|&id| id != 0);
             } else {
                 values.fill(0);
@@ -660,8 +681,7 @@ impl VanillaTerrain {
                 }
             }
             if any {
-                Arc::make_mut(&mut out.sections[si as usize]).blocks =
-                    Section::from_blocks(&values);
+                Arc::make_mut(&mut out.sections[si as usize]).blocks = Section::from_blocks(values);
             }
         }
         out
@@ -727,6 +747,7 @@ impl VanillaTerrain {
             }
         }
         let baked_min_y = chunk.terrain.min_y();
+        let mut values = [0u32; 4096];
         for si in 0..out.sections.len() as i32 {
             let section_y = out.min_y() + si * 16;
             if section_y >= lo
@@ -739,8 +760,22 @@ impl VanillaTerrain {
                         PalettedContainer::new(BLOCK_BIOME_STRATEGY, mapped);
                     continue;
                 }
+                if let Some((biomes, indices)) = chunk.baked_biomes().packed_section(baked_si) {
+                    let palette: Vec<u32> = biomes
+                        .iter()
+                        .map(|id| {
+                            u32::from(self.biome_map.get(id.0 as usize).copied().unwrap_or(0))
+                        })
+                        .collect();
+                    Arc::make_mut(&mut out.sections[si as usize]).biomes =
+                        PalettedContainer::from_packed_indices(
+                            BLOCK_BIOME_STRATEGY,
+                            indices,
+                            &palette,
+                        );
+                    continue;
+                }
                 if let Some(baked_section) = chunk.baked_biomes().section(baked_si) {
-                    let mut values = [0u32; 4096];
                     for (value, id) in values.iter_mut().zip(baked_section) {
                         *value = u32::from(self.biome_map.get(id.0 as usize).copied().unwrap_or(0));
                     }
@@ -749,7 +784,6 @@ impl VanillaTerrain {
                     continue;
                 }
             }
-            let mut values = [0u32; 4096];
             for (j, value) in values.iter_mut().enumerate() {
                 let x = j as i32 & 15;
                 let z = j as i32 >> 4 & 15;
@@ -1235,6 +1269,9 @@ impl ChunkGenerator for VanillaTerrain {
     fn forget_kept_starts(&self) {
         self.generator.forget_structure_starts();
     }
+    fn forget_starts_of(&self, which: &dyn Fn(i32, i32) -> bool) {
+        self.generator.forget_structure_starts_of(which);
+    }
     fn lod_surface(
         &self,
         worker: &mut GeneratorWorker,
@@ -1575,6 +1612,34 @@ impl ChunkGenerator for VanillaTerrain {
             retrogen: chunk.terrain.below_zero_retrogen().cloned(),
         })
     }
+    fn resume_proto(&self, worker: &mut GeneratorWorker, saved: &SavedProto) -> Option<Proto> {
+        // Retrogen runs generation over the saved chunk, and a mod's shape is laid on new terrain.
+        // A record must cover the level and hold the tick lists, which generation would else keep.
+        let column = &saved.column;
+        if saved.retrogen.is_some()
+            || self.generator.chunk_shaper().is_some()
+            || column.saved.is_none()
+        {
+            return None;
+        }
+        worker.set_alias(self.alias());
+        self.last_proto.store(
+            self.elapsed_ms().max(1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let terrain_chunk = worker
+            .resume_proto(ChunkPos::new(column.x, column.z))
+            .ok()?;
+        let terrain = &terrain_chunk.terrain;
+        if column.min_y() > terrain.min_y() || column.max_y() < terrain.min_y() + terrain.height() {
+            return None;
+        }
+        Some(Box::new(VanillaProto::Ready(Box::new(ResidentProto {
+            terrain_chunk,
+            saved_biomes: None,
+            saved_noise_biomes: None,
+        }))))
+    }
     /// Restore saved blocks, biome cells and decoration state. Structure lookups
     /// use the current generator; completed Features decoration stays done.
     fn restore_proto(&self, proto: &mut Proto, saved: SavedProto) {
@@ -1782,5 +1847,7 @@ mod default_block_entity_tests {
     }
 }
 
+#[cfg(test)]
+mod resume_tests;
 #[cfg(test)]
 mod saved_biome_tests;

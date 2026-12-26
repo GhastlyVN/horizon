@@ -1334,6 +1334,8 @@ where
         pos: ChunkPos,
         context: &mut SamplerContext,
     ) -> Result<ProtoChunk, GeneratorError> {
+        // Taken before anything can panic: the worker outlives a failed job.
+        let unfilled = std::mem::take(&mut worker.unfilled);
         let data = &self.data;
         let (min, height) = (self.settings.noise_min_y, self.settings.noise_height);
         let mut clock = std::time::Instant::now();
@@ -1440,32 +1442,37 @@ where
             _ => (Vec::new(), Starts::default(), Vec::new()),
         };
         // `FlatLevelSource.buildTerrain`: the layers, and nothing else (no noise, surface or carvers).
-        if let Some(flat) = &self.flat {
-            for (i, &state) in flat.states.iter().enumerate() {
-                let y = flat.min_y + i as i32;
-                if y >= self.settings.level_min_y + self.settings.level_height {
-                    break;
-                }
-                if flat.null[i] || data.states.get(state).is_air() {
-                    continue;
-                }
-                for z in 0..16 {
-                    for x in 0..16 {
-                        chunk
-                            .set_block_raw(
-                                pos.x.wrapping_shl(4) + x,
-                                y,
-                                pos.z.wrapping_shl(4) + z,
-                                state,
-                            )
-                            .map_err(stage("flat"))?;
+        // A saved chunk replaces every block: nothing is filled, carved or surfaced under it.
+        // A mod's terrain stages run as they always did.
+        let unfilled = unfilled && self.mod_terrain.is_none();
+        if self.flat.is_some() || unfilled {
+            if let Some(flat) = self.flat.as_ref().filter(|_| !unfilled) {
+                for (i, &state) in flat.states.iter().enumerate() {
+                    let y = flat.min_y + i as i32;
+                    if y >= self.settings.level_min_y + self.settings.level_height {
+                        break;
+                    }
+                    if flat.null[i] || data.states.get(state).is_air() {
+                        continue;
+                    }
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            chunk
+                                .set_block_raw(
+                                    pos.x.wrapping_shl(4) + x,
+                                    y,
+                                    pos.z.wrapping_shl(4) + z,
+                                    state,
+                                )
+                                .map_err(stage("flat"))?;
+                        }
                     }
                 }
+                // As for the noise fill below: vanilla's terrain post-step
+                // (ChunkStatusTasks.buildTerrain) primes the final maps and copies
+                // WORLD_SURFACE/OCEAN_FLOOR onto the `*_WG` ones, freezing them over the
+                // finished layers for decoration.
             }
-            // As for the noise fill below: vanilla's terrain post-step
-            // (ChunkStatusTasks.buildTerrain) primes the final maps and copies
-            // WORLD_SURFACE/OCEAN_FLOOR onto the `*_WG` ones, freezing them over the
-            // finished layers for decoration.
             chunk
                 .prime_heightmaps(&[
                     HeightmapType::MotionBlocking,
@@ -2489,6 +2496,8 @@ pub struct StageTimings {
 /// Worker-owned mutable caches. Biome temperature caches mirror vanilla's
 /// thread-local caches and never change results.
 pub(super) struct WorkerState {
+    /// Set for [`GeneratorWorker::resume_proto`].
+    unfilled: bool,
     pub(super) temperatures: Vec<BiomeTemperature>,
     terrain_context: SamplerContext,
     biome_context: SamplerContext,
@@ -2635,6 +2644,7 @@ trait SeededPipeline: Send + Sync {
         pieces: &[serde_json::Value],
     ) -> Result<(), String>;
     fn forget_structure_starts(&self);
+    fn forget_structure_starts_of(&self, which: &dyn Fn(i32, i32) -> bool);
     fn ring_positions(
         &self,
         worker: &mut WorkerState,
@@ -2951,6 +2961,11 @@ where
     fn forget_structure_starts(&self) {
         if let Some(structures) = &self.structures {
             structures.forget_starts();
+        }
+    }
+    fn forget_structure_starts_of(&self, which: &dyn Fn(i32, i32) -> bool) {
+        if let Some(structures) = &self.structures {
+            structures.forget_starts_of(which);
         }
     }
     #[cfg(test)]
@@ -3783,6 +3798,10 @@ impl OverworldGenerator {
     pub fn forget_structure_starts(&self) {
         self.pipeline.forget_structure_starts();
     }
+    /// [`Self::forget_structure_starts`] for the chunks `which` names.
+    pub fn forget_structure_starts_of(&self, which: &dyn Fn(i32, i32) -> bool) {
+        self.pipeline.forget_structure_starts_of(which);
+    }
     /// The chunks an older version generated, which new chunks blend with
     /// (`Blender.of`); set once, before chunks are generated.
     pub fn set_old_world(&self, world: Arc<dyn super::blending::OldWorld>) {
@@ -4094,6 +4113,7 @@ impl OverworldGenerator {
         GeneratorWorker {
             pipeline: self.pipeline.clone(),
             state: WorkerState {
+                unfilled: false,
                 temperatures: data
                     .temperatures
                     .iter()
@@ -4146,6 +4166,12 @@ impl GeneratorWorker {
         let result = self.pipeline.generate(&mut self.state, pos);
         self.state.timings.chunks += 1;
         result
+    }
+    /// [`Self::generate_proto`] for a chunk a saved record is about to overwrite: biomes and
+    /// structure starts and references, with the terrain left air.
+    pub fn resume_proto(&mut self, pos: ChunkPos) -> Result<ProtoChunk, GeneratorError> {
+        self.state.unfilled = true;
+        self.generate_proto(pos)
     }
     /// Noise/aquifer surface and its material rule, without chunks, structures or features.
     pub fn surface_sample(&mut self, x: i32, z: i32) -> Option<SurfaceSample> {
@@ -4426,6 +4452,27 @@ mod tests {
         )]);
         let none = WorldgenOverrides::default();
         assert!(build_tags(&broken, &none, "biome_tags", &mut dropped, known).is_err());
+    }
+    /// A pack's filter may hide a tag another one names: that one is dropped, and the world loads.
+    #[test]
+    fn a_tag_naming_one_a_pack_hides_is_dropped() {
+        let raw = BTreeMap::from([
+            ("c:stones".to_owned(), r#"{"values":["a"]}"#.to_owned()),
+            (
+                "p:uses".to_owned(),
+                r##"{"values":["#c:stones"]}"##.to_owned(),
+            ),
+            ("p:own".to_owned(), r#"{"values":["a"]}"#.to_owned()),
+        ]);
+        let meta = serde_json::json!({"filter": {"block": [{"namespace": "c"}]}});
+        let filter = crate::pack_filter::PackFilter::from_meta("file/p", &meta).unwrap();
+        let mut ov = WorldgenOverrides::default();
+        ov.hide_mod_terrain(&filter, "block_tags", raw.keys());
+        let mut dropped = Vec::new();
+        let raw = ov.apply("block_tags", raw);
+        let tags = build_tags(&raw, &ov, "block_tags", &mut dropped, |_| true).unwrap();
+        assert_eq!(tags.keys().collect::<Vec<_>>(), ["p:own"]);
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
     }
     #[test]
     fn malformed_pack_block_tag_layers_are_skipped_without_clearing_valid_ones() {

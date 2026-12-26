@@ -7,6 +7,8 @@ pub(super) struct PacketDrain {
     pub(super) started: bool,
     // Ordinary action deferral survives raw yields until this guest turn ends.
     pub(super) movement_held: bool,
+    // A START has gone to the game in this guest turn (`process_inbox`'s hold).
+    pub(super) dig_started: bool,
 }
 
 impl Hub {
@@ -20,6 +22,7 @@ impl Hub {
         self.solids
             .note(&self.config.dimension, &self.entity_colliders, self.ticks);
         self.lids.forget(self.ticks);
+        self.geysers.forget(self.ticks);
         let mut pass = self.packet_drain.take().unwrap_or_else(|| PacketDrain {
             conns: self
                 .guests
@@ -30,12 +33,14 @@ impl Hub {
             next: 0,
             started: false,
             movement_held: false,
+            dig_started: false,
         });
         while let Some(&conn) = pass.conns.get(pass.next) {
             let Some(i) = self.guests.iter().position(|g| g.conn == conn) else {
                 pass.next += 1;
                 pass.started = false;
                 pass.movement_held = false;
+                pass.dig_started = false;
                 continue;
             };
             // A raw root may close the physical endpoint before its Left event
@@ -46,6 +51,7 @@ impl Hub {
                 pass.next += 1;
                 pass.started = false;
                 pass.movement_held = false;
+                pass.dig_started = false;
                 continue;
             }
             if !self.here(&self.guests[i])
@@ -54,6 +60,7 @@ impl Hub {
                 pass.next += 1;
                 pass.started = false;
                 pass.movement_held = false;
+                pass.dig_started = false;
                 continue;
             }
             let frozen = self.guests[i].handover.is_some() || self.guests[i].held;
@@ -69,7 +76,14 @@ impl Hub {
                     self.tell_move_packets(i, &mut events);
                 }
             }
-            if self.process_inbox(i, ctx, &mut events, !pass.started, &mut pass.movement_held) {
+            if self.process_inbox(
+                i,
+                ctx,
+                &mut events,
+                !pass.started,
+                &mut pass.movement_held,
+                &mut pass.dig_started,
+            ) {
                 pass.started = true;
                 self.packet_drain = Some(pass);
                 return events;
@@ -80,6 +94,7 @@ impl Hub {
             pass.next += 1;
             pass.started = false;
             pass.movement_held = false;
+            pass.dig_started = false;
         }
         events
     }
@@ -106,6 +121,7 @@ impl Hub {
             pass.next += 1;
             pass.started = false;
             pass.movement_held = false;
+            pass.dig_started = false;
         }
     }
 

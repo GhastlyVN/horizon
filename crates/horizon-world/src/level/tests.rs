@@ -61,6 +61,8 @@ pub(crate) struct TestLevel {
     /// What `adjust_should_redstone_wire_connect_to` answers at a position: whether
     /// redstone wire connects there.
     pub wire_connect: HashMap<BlockPos, bool>,
+    /// A mod's `IsSignalSource` listener: the answer for each state it is asked about.
+    pub signal_source: Option<Box<dyn Fn(BlockStateId) -> bool>>,
     /// What `adjust_connects_to` answers for a kind of connection and a
     /// neighbour state: whether the fence, wall or bars connect toward it.
     pub connect: HashMap<(ConnectionKind, BlockStateId), bool>,
@@ -135,6 +137,7 @@ impl TestLevel {
             analog: HashMap::new(),
             analog_states: HashSet::new(),
             wire_connect: HashMap::new(),
+            signal_source: None,
             connect: HashMap::new(),
             cake_answer: None,
             cake_asks: Default::default(),
@@ -245,6 +248,14 @@ impl LevelAccess for TestLevel {
     ) -> bool {
         self.weak_power_directions.borrow_mut().push(direction);
         self.weak_power.get(&pos).copied().unwrap_or(vanilla)
+    }
+    fn has_signal_source_hook(&self) -> bool {
+        self.signal_source.is_some()
+    }
+    fn adjust_signal_source(&self, state: BlockStateId, vanilla: bool) -> bool {
+        self.signal_source
+            .as_ref()
+            .map_or(vanilla, |listener| listener(state))
     }
     fn has_redstone_wire_connection_hook(&self) -> bool {
         !self.wire_connect.is_empty()
@@ -2481,9 +2492,12 @@ fn game_event_sources(w: &World) -> Vec<(&'static str, BlockPos, bool)> {
 #[test]
 #[ignore = "daily"]
 fn neighbour_updates_post_game_events_without_a_source() {
-    // #20789: `LeverBlock.pull` posts `gameEvent(player, BLOCK_ACTIVATE)`, but the note
-    // block its wire powers plays `playNote(null, …)` from `NoteBlock.neighborChanged`, and
-    // a torch that loses its support goes through `Level.destroyBlock(pos, true, null)`.
+    // #20789: the note block its wire powers plays `playNote(null, …)` from
+    // `NoteBlock.neighborChanged`, a torch that loses its support goes through
+    // `Level.destroyBlock(pos, true, null)`, and the clicked lever itself calls
+    // `pull(state, level, pos, null)` (`LeverBlock.useWithoutItem` and
+    // `onExplosionHit`, read from the 26.3 and 26.4.1 jars' bytecode), so the
+    // player is null in all of their game events.
     let mut w = world!();
     w.floor(0, 8, "stone");
     let note = BlockPos::new(3, 1, 0);
@@ -2527,8 +2541,8 @@ fn neighbour_updates_post_game_events_without_a_source() {
     );
     let events = game_event_sources(&w);
     assert!(
-        events.contains(&("minecraft:block_activate", lever, false)),
-        "the lever's own event names the player: {events:?}"
+        events.contains(&("minecraft:block_activate", lever, true)),
+        "the lever's own event has no source: {events:?}"
     );
     assert!(
         events.contains(&("minecraft:note_block_play", note, true)),
@@ -4251,6 +4265,7 @@ fn jukebox_update_shape_syncs_playlist_mode() {
         above,
         w.id("chest", &[("facing", "north"), ("type", "single")]),
     );
+    w.level.containers.insert(above);
     f.behaviours
         .handle_neighbor_changed(&mut w.level, &mut w.ticks, pos, air_block);
     assert_eq!(w.get(pos), playing, "container above: playlist stays on");

@@ -13,6 +13,7 @@ mod conversion_identity;
 mod death_tail;
 mod hoglin_target;
 mod invisible_pass;
+pub(in crate::game) mod distant_mobs;
 mod mob_bodies;
 #[path = "../../creatures/mob_conversion.rs"]
 mod mob_conversion;
@@ -532,6 +533,15 @@ impl ProjectileHitter {
 enum OrbOrder {
     BeforeChild,
     AfterChild,
+}
+
+impl Creatures {
+    /// Gives back the room the mob tick's buffers kept from more than `mobs` of them.
+    pub(in crate::game) fn trim_scratch(&mut self, mobs: usize) {
+        horizon_core::room::vec(&mut self.seen_buf, mobs);
+        horizon_core::room::vec(&mut self.event_buf, mobs);
+        horizon_core::room::vec(&mut self.climb_buf, mobs);
+    }
 }
 
 impl Game<'_> {
@@ -2616,7 +2626,9 @@ impl Game<'_> {
             .iter()
             .find(|m| m.id == mob)
             .map(|m| self.mob_loot_entity(m));
-        let stacks = match (loot, this) {
+        let origin = this.as_ref().and_then(|this| this.position).unwrap_or(at);
+        let place = self.loot_place_at(origin, None);
+        let stacks = horizon_world::loot::with_native_loot_place(place, || match (loot, this) {
             (Some(loot), Some(this)) if loot.has_table(table) => {
                 let params = EntityLootParams {
                     origin: this.position,
@@ -2635,11 +2647,8 @@ impl Game<'_> {
                     .map(from_loot)
                     .collect()
             }
-            _ => self
-                .res
-                .items()
-                .loot_table(table, false, None, &mut self.world.random),
-        };
+            _ => world_items!(self).loot_table(table, false, None, &mut self.world.random),
+        });
         let dropped = !stacks.is_empty();
         for d in stacks {
             // The ItemEntity constructor's motion, from the entity's own
@@ -4155,6 +4164,9 @@ impl Game<'_> {
                         self.level_set(pos, left)?;
                     }
                 }
+                MobEvent::LowerCauldron { pos } => {
+                    self.lower_cauldron(BlockPos::new(pos[0], pos[1], pos[2]));
+                }
                 MobEvent::Particles { kind, at, count } => {
                     // Mob particle bursts (hearts, smoke, splashes) around a point.
                     if let Some(ty) = horizon_client::particles::ParticleType::from_name(kind) {
@@ -5082,6 +5094,24 @@ impl Game<'_> {
     /// `hurtServer` on the player. `from` is the source's position (none: no
     /// direction), `known`: the causing mob when it is given (`/damage`),
     /// else the melee attacker is the mob nearest to `from`.
+    /// `DamageSource.getEntity` as `entity_hurt_player` sees it when the hit's captured
+    /// attacker is a player: a guest, the player in place, or one a guest's turn displaced.
+    fn attacking_player_view(&self, id: i32) -> Option<horizon_client::advancements::EntityView> {
+        let id = u32::try_from(id).ok().filter(|&id| id != 0)?;
+        self.guest_entity_view(id, "minecraft:entity_hurt_player")
+            .or_else(|| {
+                let player = self
+                    .lan_outer_players
+                    .iter()
+                    .filter_map(|outer| outer.player.as_ref())
+                    .find(|p| p.entity_id as u32 == id)?;
+                Some(horizon_client::advancements::EntityView {
+                    kind: "minecraft:player".into(),
+                    position: [player.position.x, player.position.y, player.position.z],
+                    ..Default::default()
+                })
+            })
+    }
     pub(super) fn hurt_player_from(
         &mut self,
         amount: f32,
@@ -5112,6 +5142,14 @@ impl Game<'_> {
         let attacker = match known {
             Some(known) => known,
             None if melee.is_some() => melee,
+            // A source that names its projectile is caused by that projectile's owner: llama
+            // spit is not `#is_projectile`, and the nearest mob need not be the llama.
+            None if !projectile
+                && horizon_client::health::names_its_projectile(damage_type)
+                && self.combat.attack().projectile_entity.is_some() =>
+            {
+                self.combat.projectile_owner
+            }
             None => from
                 .filter(|_| !projectile && damage_type != "minecraft:player_attack")
                 .and_then(|from| {
@@ -5136,6 +5174,8 @@ impl Game<'_> {
             None => self.current_attack(),
         };
         attack.projectile = self.combat.attack().projectile;
+        attack.projectile_entity = self.combat.attack().projectile_entity;
+        attack.direct_nbt = self.combat.attack().direct_nbt.clone();
         attack.direct = self.combat.attack().direct;
         attack.position = from;
         attack.projectile_weapon = self.combat.attack().projectile_weapon.clone();
@@ -5167,7 +5207,8 @@ impl Game<'_> {
         // runs `applyItemBlocking` before `dealDefaultKnockback`).
         let mut default_push: Option<([f64; 2], HurtSource<'_>)> = None;
         let events_before = self.player.as_ref().map_or(0, |p| p.events.len());
-        let damage_outcome = if let Some(id) = self.health_resources.damage.id(damage_type) {
+        let source_id = self.health_resources.damage.id(damage_type);
+        let damage_outcome = if let Some(id) = source_id {
             let weapon = self.player_armor_weapon(attacker, projectile);
             self.hurt_player_equipment(
                 id,
@@ -5182,6 +5223,13 @@ impl Game<'_> {
         } else {
             Ok(Default::default())
         };
+        // record_combat consumes the attacker on RecordedDamage or, for a
+        // fully absorbed or blocked hit, the criterion alone. A hit ignored
+        // during cooldown emits neither.
+        let recorded = self.player.as_ref().is_some_and(|p| {
+            super::combat::hit_recorded(p.events.get(events_before..), source_id)
+        });
+        self.combat.finish_hit(damage_type, !refused && recorded);
         if let Ok(o) = damage_outcome
             && let Some(player) = self.player.as_mut()
             && {
@@ -5246,27 +5294,29 @@ impl Game<'_> {
         // The view is stashed for `record_combat` to fire when the hurt's
         // Criterion event drains: environmental hurts fire from there too,
         // and no hurt fires twice.
-        self.combat.forget_noted(outcome.canceled || refused);
         if outcome.hurt || outcome.sound {
             let source = attacker
                 .or(owner)
                 .and_then(|id| self.mob_index.get(&self.mobs, id))
-                .map(|m| self.mob_entity(m));
+                .map(|m| self.mob_entity(m))
+                .or_else(|| self.attacking_player_view(causing));
+            // `DamageSourcePredicate.matches` tests `getDirectEntity`: the
+            // projectile itself, whoever shot it.
+            let struck_by = attack.direct_projectile(damage_type);
+            // `/damage ... by` a projectile alone makes it the causing entity too.
+            // `AbstractArrow.onHitEntity`: so is an arrow or a trident whose owner is
+            // none or gone (`getOwner() != null ? owner : this`).
+            let ownerless =
+                source.is_none() && (attacker.or(owner).is_some() || causing == 0);
+            let own_cause = struck_by.is_some()
+                && (attack.projectile == Some(causing)
+                    || (attack.projectile_is_arrow && attack.direct.is_none() && ownerless));
+            let source = source.or_else(|| struck_by.clone().filter(|_| own_cause));
             self.combat.criterion_views.push((
                 horizon_client::advancements::DamageView {
                     kind: damage_type.to_owned(),
-                    // Arrows and the like name no direct entity here; a
-                    // rocket's burst names the rocket.
-                    direct: if rocket {
-                        Some(horizon_client::advancements::EntityView {
-                            kind: "minecraft:firework_rocket".to_owned(),
-                            position: from.unwrap_or_default(),
-                            ..Default::default()
-                        })
-                    } else {
-                        source.clone().filter(|_| !projectile)
-                    },
-                    is_direct: !projectile,
+                    is_direct: own_cause || (!projectile && struck_by.is_none()),
+                    direct: struck_by.or_else(|| source.clone().filter(|_| !projectile)),
                     source,
                     original: amount,
                     actual: outcome.dealt,
@@ -5348,16 +5398,18 @@ impl Game<'_> {
         self.give_player_effect("minecraft:wither", 40, 0);
     }
     pub(in crate::game) fn hurt_player_by(&mut self, damage_type: &str, amount: f32) {
-        let mut canceled = false;
         let attack = self.current_attack();
+        let events_before = self.player.as_ref().map_or(0, |p| p.events.len());
+        let source = self.health_resources.damage.id(damage_type);
         if self.player.is_some()
-            && let Some(id) = self.health_resources.damage.id(damage_type)
-            && let Ok(o) =
-                self.hurt_player_equipment(id, amount, None, false, 0, false, &attack, None)
+            && let Some(id) = source
         {
-            canceled = o.canceled;
+            let _ = self.hurt_player_equipment(id, amount, None, false, 0, false, &attack, None);
         }
-        self.combat.forget_noted(canceled);
+        let recorded = self.player.as_ref().is_some_and(|p| {
+            super::combat::hit_recorded(p.events.get(events_before..), source)
+        });
+        self.combat.finish_hit(damage_type, recorded);
     }
     /// `Player.aiStep` touching arrows in its box grown by (1, 0.5, 1):
     /// `AbstractArrow.playerTouch`, then `Player.take`'s pickup sound at the
@@ -5483,7 +5535,11 @@ impl Game<'_> {
             });
         }
         let mut projectiles = self.creatures.projectiles.lift();
-        let mut proj_ids: Vec<u32> = if has_each {
+        // A mod may keep a projectile from a portal: it is asked with the projectile where its
+        // flight ended, which then ticks again from before that flight, by the answer.
+        let travel_asked = self.native_hears_travel();
+        let mut answered: Option<(u32, bool)> = None;
+        let mut proj_ids: Vec<u32> = if has_each || travel_asked {
             projectiles.iter().map(|p| p.id).collect()
         } else {
             Vec::new()
@@ -5524,6 +5580,11 @@ impl Game<'_> {
         // projectile's search goes over these alone.
         let mut redirectable_candidates =
             redirectable_projectile_indices(&projectiles, &redirectable_types);
+        // `Projectile.tick` handles a portal the projectile moved through before it handles
+        // what it hit there. Few levels have a portal, and only those are asked.
+        let mut portal_sections = std::mem::take(&mut self.portals.sections);
+        let has_portals = self.remote.is_none() && self.level_may_hold_portal(&mut portal_sections);
+        let portal_sections = std::cell::RefCell::new(portal_sections);
         let mut i = 0;
         while i < projectiles.len() {
             if self.entity_joined_this_pass(projectiles[i].id) {
@@ -5555,10 +5616,11 @@ impl Game<'_> {
                 i += 1;
                 continue;
             }
+            let answer = answered.take().filter(|a| a.0 == current_id).map(|a| a.1);
             let mut current_join = projectiles[i].join;
             let current_kind = projectiles[i].entity_type();
             let each_here = has_each && round.each(current_kind);
-            if each_here {
+            if each_here && answer.is_none() {
                 let mut canceled = false;
                 let proj_changed = self.projectile_yield_each(
                     &mut projectiles,
@@ -5634,12 +5696,26 @@ impl Game<'_> {
             let pearl_chunk_before = matches!(projectiles[i].kind, ProjectileKind::EnderPearl)
                 .then(|| Self::chunk_of(at));
             let mut redirect = None;
+            let met = std::cell::Cell::new(None);
+            let to_ask = has_portals && travel_asked && answer.is_none();
+            let unflown = to_ask.then(|| projectiles[i].clone());
             {
                 // A projectile's tick reads blocks, fluids and boxes, never the teams: their pass over
                 // every entity ran once per projectile (`mob_teams`).
                 let w = self.mob_world_base_without_teams(&[]);
                 let rain = self.arrow_rain();
-                let scene = self.arrow_scene(&rain);
+                let leaves = |p: &Projectile, from: Vec3| {
+                    let owner = super::nether_portal::pearl_owner(p);
+                    let sections = &mut portal_sections.borrow_mut();
+                    if answer != Some(false) {
+                        met.set(self.portal_in_flight(p, from, p.position, owner, sections));
+                    }
+                    met.get().is_some()
+                };
+                let mut scene = self.arrow_scene(&rain);
+                if has_portals {
+                    scene.portals = Some(&leaves);
+                }
                 projectiles.update(i, |p| {
                     if vanish
                         && matches!(p.kind, ProjectileKind::EnderPearl)
@@ -5652,7 +5728,7 @@ impl Game<'_> {
                     }
                     // The projectile as it was, to fly on if a mod cancels its impact.
                     let before = (hear && !p.stuck).then(|| p.clone());
-                    let wind_before = vehicle_winds.before(p);
+                    let wind_before = vehicle_winds.before(p, &self.crystals);
                     let mob_shot = !matches!(p.owner, Some(Who::Player));
                     // A player's arrows, snowballs and eggs meet every player; a
                     // guest's flies from that guest (Projectile.getOwner), not
@@ -5706,7 +5782,7 @@ impl Game<'_> {
                         // The pickable projectiles come after the entities.
                         near.extend_from_slice(&winds);
                     }
-                    let (keep, hit) = if p.arrow.is_some() {
+                    let (mut keep, mut hit) = if p.arrow.is_some() {
                         // The owner's root-vehicle tree: until the arrow has
                         // left it none of it can be hit, and the tree is only
                         // gathered while that is still to decide.
@@ -5726,6 +5802,24 @@ impl Game<'_> {
                             border,
                         })
                     };
+                    if has_portals && p.arrow.is_none() && hit != Hit::None {
+                        let hit_at = p.position;
+                        if matches!(p.kind, ProjectileKind::ShulkerBullet { .. }) {
+                            // `ShulkerBullet.tick` goes the whole way of its motion.
+                            p.position = p.previous.add_vector(p.velocity);
+                        }
+                        if leaves(p, p.previous) {
+                            (keep, hit) = (true, Hit::None);
+                        } else {
+                            p.position = hit_at;
+                        }
+                    }
+                    if shooter.is_some() {
+                        p.owner = Some(Who::Player);
+                    }
+                    if to_ask && met.get().is_some() {
+                        return;
+                    }
                     // A contact of a projectile without horizontal motion makes nothing (`powder_snow_particle`:
                     // `particle_velocity` refuses it before any draw), so its sweep is skipped: every arrow stuck in
                     // the ground swept its cells each tick.
@@ -5744,15 +5838,28 @@ impl Game<'_> {
                             snow_contacts.push((block, p.position, p.velocity));
                         }
                     }
-                    if shooter.is_some() {
-                        p.owner = Some(Who::Player);
-                    }
                     if let Some(at) = p.take_shoot_event() {
                         shoot_events.push((p.owner, p.guest, [at.x, at.y, at.z]));
                     }
                     if p.take_fire_destroyed() {
                         burned.push(p.clone());
                     }
+                    use horizon_client::arrows::{ArrowEvent, ArrowSound, BlockReaction};
+                    let (pitch, blocks) = p.take_put_out();
+                    let owner = (p.owner, p.guest, p.owner_uuid);
+                    for pos in blocks {
+                        let event = self.projectile_reaction(owner, pos, BlockReaction::PutOut);
+                        arrow_events.extend(event.map(|event| (p.position, event)));
+                    }
+                    arrow_events.extend(pitch.map(|pitch| {
+                        let (sound, volume) = (ArrowSound::Extinguish, 0.7);
+                        let event = ArrowEvent::Sound {
+                            sound,
+                            volume,
+                            pitch,
+                        };
+                        (p.position, event)
+                    }));
                     // AbstractHurtingProjectile.tick ends with createParticleTrail.
                     if super::remote_projectiles::has_smoke_trail(&p.kind) {
                         trails.push(p.position);
@@ -5819,7 +5926,7 @@ impl Game<'_> {
                         keep_flags[i] = false;
                         return;
                     }
-                    vehicle_winds.met(wind_before, hit);
+                    vehicle_winds.met(p.id, wind_before, hit, &self.crystals);
                     if hit != Hit::None {
                         if let Some(before) = before {
                             impacts.push(Impact {
@@ -5843,6 +5950,44 @@ impl Game<'_> {
                         redirect = Some((j, (p.owner, p.owner_uuid, p.guest)));
                     }
                 });
+            }
+            if let Some(way) = met.get().filter(|_| answer.is_none()) {
+                if let Some(unflown) = unflown {
+                    let flown = (projectiles[i].position, projectiles[i].velocity);
+                    let mut may = false;
+                    let proj_changed = self.projectile_yield_each(
+                        &mut projectiles,
+                        &mut proj_ids,
+                        &mut keep_flags,
+                        &mut impacts,
+                        &mut cache,
+                        |game| may = game.may_leave_by(current_id, way),
+                    );
+                    if proj_changed {
+                        redirectable_candidates =
+                            redirectable_projectile_indices(&projectiles, &redirectable_types);
+                    }
+                    // One the mod moved, turned or discarded is done for this tick.
+                    let target = super::commands::Target::Projectile(current_id);
+                    let here = projectiles.iter().position(|p| {
+                        p.id == current_id
+                            && (p.position, p.velocity) == flown
+                            && !self.persist.removals.contains(&target)
+                    });
+                    if let Some(here) = here {
+                        projectiles.store_back(here, unflown);
+                        answered = Some((current_id, may));
+                    }
+                    i = here
+                        .or_else(|| {
+                            projectiles.iter().position(|p| {
+                                !self.entity_joined_this_pass(p.id) && p.join > current_join
+                            })
+                        })
+                        .unwrap_or(projectiles.len());
+                    continue;
+                }
+                self.may_leave_by(current_id, way);
             }
             // `AbstractHurtingProjectile.tick` ignites a fireball every tick, and
             // `Entity.igniteForTicks` clears its freeze.
@@ -5958,6 +6103,7 @@ impl Game<'_> {
             }
         }
         horizon_threads::work::clear_work();
+        self.portals.sections = portal_sections.into_inner();
         self.creatures.pickable_projectile_targets = winds;
         for (block, position, movement) in snow_contacts {
             self.powder_snow_particle(block, position, movement);
@@ -6062,7 +6208,7 @@ impl Game<'_> {
             }
             // A guest's projectile lands as theirs: a pearl takes them, what
             // it hurts answers to them. One hitting the host (`Who::Player`
-            // here) stays the host's hit.
+            // here) contacts the host, but a pearl still takes its thrower.
             let hits_host = matches!(
                 hit,
                 Hit::Entity {
@@ -6071,12 +6217,11 @@ impl Game<'_> {
                 }
             );
             // A pearl that loaded before its thrower joined this game is theirs now: it takes them.
-            if !hits_host && let Some(conn) = self.pearl_thrower_here(&p) {
+            if let Some(conn) = self.pearl_thrower_here(&p) {
                 (p.owner, p.guest) = (Some(Who::Player), Some(conn));
             }
             // A pearl with no connection to go by whose thrower another region holds takes them too.
             let far_owner = (p.guest.is_none()
-                && !hits_host
                 && p.kind == horizon_client::projectiles::ProjectileKind::EnderPearl)
                 .then(|| self.far_pearl_owner_by_uuid(&p))
                 .flatten();
@@ -6085,23 +6230,37 @@ impl Game<'_> {
                 continue;
             }
             match p.guest {
-                Some(conn)
-                    if !matches!(
-                        hit,
+                Some(conn) if !hits_host || p.kind == ProjectileKind::EnderPearl => {
+                    // Name the host by id across the swap. Who::Player will
+                    // refer to the thrower during the teleport hook.
+                    let hit = if let Hit::Entity {
+                        who: Who::Player,
+                        at,
+                    } = hit
+                    {
+                        let attack = self.projectile_attack(&p);
+                        let refused = !self.projectile_hit_on_host_allowed(conn);
+                        self.with_attack(attack, |g| g.pearl_player_contact(&p, refused));
                         Hit::Entity {
-                            who: Who::Player,
-                            ..
+                            who: Who::Mob(self.own_entity_id() as u32),
+                            at,
                         }
-                    ) =>
-                {
+                    } else {
+                        hit
+                    };
                     self.guest_projectile_hit(conn, &mut p, hit)?;
                 }
                 Some(conn)
                     if p.owner == Some(Who::Player)
-                        && matches!(p.kind, ProjectileKind::Arrow { .. })
-                        && !self.secondary_hit_on_host_allowed(conn) =>
+                        && matches!(
+                            p.kind,
+                            ProjectileKind::Arrow { .. }
+                                | ProjectileKind::IceBall
+                                | ProjectileKind::WindCharge
+                        )
+                        && !self.projectile_hit_on_host_allowed(conn) =>
                 {
-                    // Let the usual refused-hit path handle the arrow's bounce.
+                    // Refuse damage but still let the projectile bounce, break or burst.
                     let saved = std::mem::replace(&mut self.combat.refuse_player_hit, true);
                     let result = self.projectile_hit(&p, hit);
                     self.combat.refuse_player_hit = saved;
@@ -6117,6 +6276,18 @@ impl Game<'_> {
         self.flush_lan_explosions();
         self.flush_wind_bursts()
     }
+
+    /// `ServerPlayer.hurtServer` checks the shooter's team before projectile damage.
+    fn projectile_hit_on_host_allowed(&mut self, shooter: u32) -> bool {
+        let attacker = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guest(shooter))
+            .and_then(|g| self.score.board.players_team(&g.name));
+        self.player_may_harm(self.player_team(), attacker)
+            && self.secondary_hit_on_host_allowed(shooter)
+    }
+
     /// `LivingEntity.hurtServer`'s `setLastHurtByPlayer` for a projectile a
     /// player owns (a fireball they turned back): the kill is theirs, so a
     /// guest's (the host on its server thread too) reaches their statistics
@@ -6174,14 +6345,47 @@ impl Game<'_> {
             Hit::None | Hit::Block { .. } => {}
         }
     }
+    /// `ThrownEnderpearl.onHitEntity` asks the struck player to take
+    /// zero damage. The teleport belongs to the thrower independently.
+    fn pearl_player_contact(&mut self, p: &Projectile, refused: bool) {
+        // A host or guest contact can run outside projectile_hit_landed.
+        self.combat.projectile_owner = match p.owner {
+            Some(Who::Mob(id)) => Some(id),
+            _ => None,
+        };
+        self.combat.projectile_direct =
+            Some(self.target_name(super::commands::Target::Projectile(p.id)));
+        // A pearl that comes back to its thrower still checks PvP and
+        // friendly fire before the zero-damage contact.
+        let refused = refused
+            || (p.owner == Some(Who::Player)
+                && p.guest == self.lan_acting
+                && !self.player_may_harm(self.player_team(), self.player_team()));
+        let saved = std::mem::replace(&mut self.combat.refuse_player_hit, refused);
+        self.mob_hits_player(
+            0.0,
+            [p.previous.x, p.previous.y, p.previous.z],
+            "minecraft:thrown",
+        );
+        self.combat.refuse_player_hit = saved;
+    }
+
     /// A pearl that lands here whose thrower, the player `uuid`, another region holds: it lands here, and takes
     /// them there (region_entities.rs).
     fn land_far_pearl(&mut self, p: &Projectile, hit: Hit, uuid: u128) -> Result<()> {
         let mut here = p.clone();
         here.owner = None;
         here.guest = None;
+        // A crystal's hit slot is invalid once the impact destroys it.
+        let impact = mod_api::__private::listened(mod_api::HookId::EnderPearlTeleport)
+            .then(|| self.pearl_impact(p.id, hit));
         self.projectile_hit(&here, hit)?;
-        self.send_far_pearl(uuid, p.previous);
+        let cooldown = self.pearl_portal_cooldown(p.id) > 0;
+        if let Some(impact) = impact {
+            self.send_far_pearl_hit(uuid, p.previous, cooldown, impact);
+        } else {
+            self.send_far_pearl(uuid, p.previous, cooldown);
+        }
         Ok(())
     }
     /// `projectile_hit` for a projectile the guest `conn` shot, run as them;
@@ -6576,6 +6780,7 @@ impl Game<'_> {
                 BlockReaction::Light(lit) | BlockReaction::LightCandle(lit) => {
                     let _ = self.level_set([pos.x, pos.y, pos.z], lit);
                 }
+                BlockReaction::PutOut => self.put_out_by_block(pos),
             },
             // `AbstractArrow.hitBlockEnchantmentEffects`: the weapon's
             // datapack hit-block effects where the arrow stuck.
@@ -6642,6 +6847,7 @@ impl Game<'_> {
             owners: self,
             can_harm_player: self,
             border: Some(self.border.bounds()),
+            portals: None,
         }
     }
     /// Dispatch with the projectile's actual owner context, including a guest shooter.
@@ -6707,7 +6913,13 @@ impl Game<'_> {
     }
     /// `ThrownEnderpearl.onHit` for a living non-player owner: the same hook,
     /// then the normal entity teleport, without a player's endermite roll or damage.
-    fn mob_pearl_teleport(&mut self, pearl: &Projectile, id: u32, hit: Hit) {
+    fn mob_pearl_teleport(
+        &mut self,
+        pearl: &Projectile,
+        id: u32,
+        hit: Hit,
+        impact: Option<super::native_projectiles::PearlImpact>,
+    ) {
         let Some(owner) = self.entity(id) else { return };
         let Some(from) = self
             .mobs
@@ -6724,8 +6936,11 @@ impl Game<'_> {
         };
         let dimension = self.dim;
         let _: std::result::Result<(), ()> = mod_api::run_transaction(self, |game, _| {
-            let (mut target, _, cancel) =
-                game.native_pearl_teleport(owner, pearl.id, from, pearl.previous, 0.0, hit);
+            let (mut target, _, cancel) = if let Some(impact) = impact {
+                game.pearl_teleport_event(owner, impact, from, pearl.previous, 0.0)
+            } else {
+                game.native_pearl_teleport(owner, pearl.id, from, pearl.previous, 0.0, hit)
+            };
             // Listener writes stay in the transaction; never overwrite a changed,
             // dead, sleeping or removed owner using the old decision.
             if cancel
@@ -6817,6 +7032,13 @@ impl Game<'_> {
         self.settle_hurt_teleports()
     }
     fn projectile_hit_landed(&mut self, p: &Projectile, hit: Hit) -> Result<()> {
+        // A crystal's hit slot is invalid once the impact destroys it. The
+        // far-owner path already captures its own impact before landing here.
+        let mut pearl_impact = (p.kind == ProjectileKind::EnderPearl
+            && p.owner.is_some()
+            && matches!(hit, Hit::Entity { who: Who::Mob(id), .. } if id >= super::dragon::CRYSTAL_IDS)
+            && mod_api::__private::listened(mod_api::HookId::EnderPearlTeleport))
+        .then(|| self.pearl_impact(p.id, hit));
         // Projectile.onHitBlock: BlockState.onProjectileHit, for every
         // projectile (a wind charge out of the world's top has no face).
         if let Hit::Block { pos, at, face } = hit
@@ -6857,6 +7079,7 @@ impl Game<'_> {
             who: Who::Mob(id),
             at,
         } = hit
+            && p.kind != ProjectileKind::EnderPearl
             && self.lan_projectile_hit(p, id, at)
         {
             return Ok(());
@@ -7496,11 +7719,27 @@ impl Game<'_> {
                     who: Who::Player, ..
                 } = hit
                 {
-                    self.mob_hits_player(
-                        0.0,
-                        [p.previous.x, p.previous.y, p.previous.z],
-                        "minecraft:thrown",
-                    );
+                    self.pearl_player_contact(p, false);
+                } else if let Hit::Entity {
+                    who: Who::Mob(id), ..
+                } = hit
+                    && let Some(conn) = self
+                        .lan
+                        .as_ref()
+                        .and_then(|host| host.hub.guests.find_entity(id as i32, |_| true))
+                        .map(|g| g.conn)
+                {
+                    if self.lan_acting == Some(conn) {
+                        self.pearl_player_contact(p, false);
+                    } else {
+                        let attack = self.current_attack();
+                        let team = self.player_team().cloned();
+                        self.guest_hit_by(conn, |g| {
+                            let refused = p.owner == Some(Who::Player)
+                                && !g.player_may_harm(g.player_team(), team.as_ref());
+                            g.with_attack(attack, |g| g.pearl_player_contact(p, refused))
+                        });
+                    }
                 } else if let Hit::Entity {
                     who: Who::Mob(id), ..
                 } = hit
@@ -7535,8 +7774,11 @@ impl Game<'_> {
                 {
                     let dimension = self.dim;
                     let target;
-                    (target, damage, cancel) =
-                        self.native_pearl_teleport(owner, p.id, from, to, damage, hit);
+                    (target, damage, cancel) = if let Some(impact) = pearl_impact.take() {
+                        self.pearl_teleport_event(owner, impact, from, to, damage)
+                    } else {
+                        self.native_pearl_teleport(owner, p.id, from, to, damage, hit)
+                    };
                     cancel |= self.dim != dimension
                         || self.player.as_ref().is_none_or(|pl| pl.position != from)
                         || self.native_acting_player().map(|player| player.entity()) != Some(owner);
@@ -7585,15 +7827,7 @@ impl Game<'_> {
                     // ThrownEnderpearl: a pearl still on its own portal
                     // cooldown leaves it on its owner
                     // (`owner.setPortalCooldown()`, the player's delay).
-                    let pearl_on_cooldown = self.end.gateways.get(&p.id).map_or_else(
-                        || {
-                            self.portals
-                                .entities
-                                .get(&p.id)
-                                .is_some_and(|state| state.cooldown > 0)
-                        },
-                        |traveller| traveller.cooldown() > 0,
-                    );
+                    let pearl_on_cooldown = self.pearl_portal_cooldown(p.id) > 0;
                     if pearl_on_cooldown {
                         // A pearl lands in the level tick, outside any guest
                         // turn, where `portals.player` is only the transit
@@ -7624,7 +7858,7 @@ impl Game<'_> {
                     self.pearl_takes_owner(to, damage);
                 }
                 if let Some(Who::Mob(id)) = p.owner {
-                    self.mob_pearl_teleport(p, id, hit);
+                    self.mob_pearl_teleport(p, id, hit, pearl_impact);
                 }
             }
             (ProjectileKind::SmallFireball, hit) => match hit {
@@ -8320,6 +8554,10 @@ impl Game<'_> {
             self.keys.held(Action::Sneak) || self.keys.raw(&winit::keyboard::KeyCode::ShiftRight);
         let held_damage = held.as_ref().map_or(0, |h| h.damage as i32);
         let held_extra = held.as_ref().and_then(|h| h.extra.clone());
+        let shear_place = (shears && self.mobs[index].species() == Species::Sheep).then(|| {
+            let at = self.mobs[index].position;
+            self.loot_place_at([at.x, at.y, at.z], None)
+        });
         let m = &mut self.mobs[index];
         if !m.alive() {
             return Ok(false);
@@ -8435,12 +8673,15 @@ impl Game<'_> {
                 m.extra.sheared = true;
                 let color = horizon_client::mobs::render::DYE_NAMES[m.extra.color as usize & 15];
                 drops_table = format!("minecraft:shearing/sheep/{color}");
-                let stacks = world_items!(self).loot_table(
-                    &drops_table,
-                    false,
-                    None,
-                    &mut self.world.random,
-                );
+                let place = shear_place.unwrap_or_default();
+                let stacks = horizon_world::loot::with_native_loot_place(place, || {
+                    world_items!(self).loot_table(
+                        &drops_table,
+                        false,
+                        None,
+                        &mut self.world.random,
+                    )
+                });
                 drops.extend(stacks.into_iter().map(|s| (s.item.to_string(), s.count)));
                 wool = true;
                 let ctx = self.who_context(Some(horizon_client::mobs::Who::Player), None);
@@ -8827,6 +9068,10 @@ impl Game<'_> {
                     Some(sound) => {
                         consume = true;
                         eat = sound;
+                        // Hoglin.mobInteract: setPersistenceRequired once it took the food.
+                        if species == Species::Hoglin {
+                            self.mobs[index].persistent = true;
+                        }
                         // Axolotl.usePlayerItem: a tropical fish bucket is
                         // emptied into a water bucket in its place.
                         if species == Species::Axolotl && &*item == "minecraft:tropical_fish_bucket"
@@ -9072,8 +9317,8 @@ impl Game<'_> {
             LevelSound::new(sound, [at.x, at.y, at.z], 1.0, 1.0).in_source(SoundSource::Players);
         self.play_bound_sound(shear, mob.0, None);
         self.mobs[index].extra.sheared = true;
-        let mut stacks = self.sequence_loot(table, table, tool.as_ref());
         let origin = [at.x, at.y, at.z];
+        let mut stacks = self.sequence_loot(table, table, tool.as_ref(), origin);
         let player = Some(self.native_acting_id());
         self.native_use_drops(
             table,
@@ -9749,6 +9994,9 @@ impl Game<'_> {
         // Who watches (`Entity.isInvisibleTo`): the local player's team.
         let viewer = self.player_team();
         self.rendered_mobs.set(0);
+        self.distant_mobs
+            .borrow_mut()
+            .begin(self.skin_models.borrow().generation());
         let (skinning, hooks) = (self.skinning(), self.mob_render_listened());
         let mob_data = self.res.mob_data();
         // Mobs the cave-culling graph proves out of sight are left out before their model is
@@ -9805,6 +10053,7 @@ impl Game<'_> {
                 seen_invisible,
                 pass,
                 culling,
+                distant,
             } = visit;
             let layers_only = pass.layers_only;
             let illusioner_mirrors = pass.illusioner_mirrors;
@@ -9873,17 +10122,20 @@ impl Game<'_> {
                 && !modded
                 && horizon_client::mobs::render::layers_shown(mob);
             if worn_first {
-                self.mob_block_geometry(mob, camera, alpha, packed, None, out);
+                self.mob_block_geometry(mob, camera, alpha, packed, !distant, None, out);
             }
             // Other players and mannequins on a server: AvatarRenderer's HumanoidArmorLayer.
-            let armor = if horizon_client::mobs::render::avatar(mob) {
+            let armor = if horizon_client::mobs::render::avatar(mob) && !distant {
                 self.worn_armor_layers(mob)
             } else {
                 Vec::new()
             };
             // `HumanoidArmorLayer` for the mob's own equipment: each worn
             // stack's `equippable` asset in the equipment table.
-            let worn = self.mob_armor_layers(mob);
+            let mut worn = self.mob_armor_layers(mob);
+            if distant {
+                worn.armor = Default::default();
+            }
             let body = out.len();
             // The GPU path: an ordinary mob (or unarmored player when improved transparency is
             // off and `SkinModels::tagged` permits `OIT_ENTITY`), no layers the CPU path changes
@@ -9905,7 +10157,10 @@ impl Game<'_> {
             let (mut skinned, mut parts, added) = (None, None, layer_plan.layers);
             let want_parts = hooks.any_post_for(is_player) || added.is_some();
             let mut hands = horizon_client::mobs::render::HeldTransforms::default();
-            let mut held_drawn = false;
+            // A far mob's hands are left empty.
+            let mut held_drawn = distant && horizon_client::mobs::held::only_hands(mob);
+            // Between the frames a far mob is posed in, its last pose again.
+            let reuses = distant && mob_bodies::reuses_pose(mob) && !want_parts && !mob_packs.has_cem();
             let dynamic_skin = mob
                 .skin
                 .as_deref()
@@ -9915,13 +10170,32 @@ impl Game<'_> {
                     let mut models = self.skin_models.borrow_mut();
                     let mut frame = self.skin_frame.borrow_mut();
                     let mark = frame.mark();
+                    let mut distant_mobs = self.distant_mobs.borrow_mut();
+                    let base = reuses.then(|| {
+                        horizon_client::mobs::render::base_transform(mob, alpha as f32, camera)
+                    });
+                    if let Some((draws, base)) = distant_mobs.kept(mob.id).zip(base) {
+                        skinned = Some((mark, draws.push(&mut frame, base)));
+                        return;
+                    }
+                    let from = out.len();
+                    // Keeps a far mob's pose, when the GPU draws all of it.
+                    let mut keep = |frame: &horizon_client::gfx::entity_skin::SkinFrame,
+                                    out: &Vec<Vertex>,
+                                    bounds| match base {
+                        Some(base) if out.len() == from => {
+                            distant_mobs.keep(mob.id, frame, mark, bounds, base);
+                        }
+                        _ => distant_mobs.forget(mob.id),
+                    };
                     if let Some(body) = ahead
                         .as_mut()
                         .zip(posed)
                         .and_then(|(ahead, (i, _))| ahead.bodies.append(i, &mut frame, out))
                     {
                         hands = body.hands;
-                        held_drawn = body.held;
+                        held_drawn |= body.held;
+                        keep(&frame, out, body.bounds);
                         skinned = Some((mark, body.bounds));
                         return;
                     }
@@ -9941,7 +10215,9 @@ impl Game<'_> {
                         &mut skin,
                         Some(&mut hands),
                     );
-                    skinned = Some((mark, skin.bounds));
+                    let bounds = skin.bounds;
+                    keep(&frame, out, bounds);
+                    skinned = Some((mark, bounds));
                 } else if !modded {
                     if seen_invisible {
                         horizon_client::mobs::render::render_seen_invisible(
@@ -10026,13 +10302,18 @@ impl Game<'_> {
                 if !invisible && !horizon_client::mobs::render::hides_cape(mob, &hidden) {
                     self.player_cape_geometry(mob, chest, camera, alpha as f32, packed, out);
                 }
-                if !invisible && let Some(name) = self.remote_player_name(mob.id) {
+                if !invisible && !distant && let Some(name) = self.remote_player_name(mob.id) {
                     self.player_ears_geometry(mob, name, camera, alpha as f32, packed, out);
                 }
                 self.player_elytra_geometry(mob, chest, camera, alpha as f32, packed, out);
-                self.shoulder_parrots_geometry(mob, camera, alpha as f32, packed, out);
+                if !distant {
+                    self.shoulder_parrots_geometry(mob, camera, alpha as f32, packed, out);
+                }
                 self.spin_attack_geometry(mob, camera, alpha as f32, packed, out);
-                self.stuck_in_body_geometry(mob, mob.id as i32, camera, alpha as f32, packed, out);
+                if !distant {
+                    let seed = mob.id as i32;
+                    self.stuck_in_body_geometry(mob, seed, camera, alpha as f32, packed, out);
+                }
             } else if layers && !modded {
                 // HumanoidMobRenderer's WingsLayer: no `isInvisible` check either. A mod's
                 // renderer for the type replaces the vanilla layers, wings included.
@@ -10062,7 +10343,7 @@ impl Game<'_> {
                 if !modded && !worn_first && !held_drawn {
                     // Held items join the GPU path's draws, their silhouette too.
                     let skin = (skinning && silhouette_on_gpu).then_some((&mut skinned, &hands));
-                    self.mob_block_geometry(mob, camera, alpha, packed, skin, out);
+                    self.mob_block_geometry(mob, camera, alpha, packed, !distant, skin, out);
                 }
                 let stock_context = crate::game::native_entity_layers::StockLayerContext {
                     hidden: layer_plan.hidden,
@@ -10287,7 +10568,9 @@ impl Game<'_> {
                     out,
                 );
                 self.lit_entity(start..out.len());
-                if a.arrow.as_ref().is_some_and(|s| s.on_fire()) {
+                if a.arrow.as_ref().is_some_and(|s| s.on_fire())
+                    && !self.entity_flames_hidden(a.id, a.entity_type())
+                {
                     flame_geometry(atlas, c, 0.5, 0.5, self.yaw, light, out);
                 }
                 return;
@@ -10418,7 +10701,7 @@ impl Game<'_> {
             // fire block burns (`ThrowableProjectile.tick`'s
             // `applyEffectsFromBlocks`), and ThrownItemRenderer draws the flame
             // over its box as any other entity renderer does.
-            if a.on_fire() {
+            if a.on_fire() && !self.entity_flames_hidden(a.id, a.entity_type()) {
                 let size = a.kind.size() as f32;
                 flame_geometry(atlas, c, size, size, self.yaw, light, out);
             }
@@ -10549,19 +10832,9 @@ pub(super) fn projectile_entity(kind: horizon_client::mobs::DamageKind) -> Optio
         _ => None,
     }
 }
-/// A Horizon item stack as a loot stack (id, count, damage, enchantments,
-/// and its custom data as SNBT for `minecraft:custom_data` predicates).
+/// A Horizon item stack as a loot stack: id, count, damage, enchantments,
+/// and its component patch for item predicates.
 fn to_loot(stack: &ItemStack) -> horizon_world::loot::LootStack {
-    let components = stack
-        .custom_data()
-        .map(|data| {
-            (
-                "minecraft:custom_data".to_owned(),
-                Some(horizon_core::nbt::Tag::Compound(data.clone())),
-            )
-        })
-        .into_iter()
-        .collect();
     horizon_world::loot::LootStack {
         item: stack.item.to_string(),
         count: stack.count as i32,
@@ -10577,7 +10850,7 @@ fn to_loot(stack: &ItemStack) -> horizon_world::loot::LootStack {
         ominous_amplifier: None,
         stew_effects: Vec::new(),
         names: Vec::new(),
-        components,
+        components: stack.loot_components(),
     }
 }
 /// A generated loot stack as a Horizon item stack.

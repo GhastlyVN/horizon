@@ -49,6 +49,7 @@ fn parse(body: &[u8], asset: Option<&str>) -> Result<Vec<Release>, String> {
                 date: String::new(),
                 time: String::new(),
                 asset: Some((url, found["size"].as_u64()?)),
+                withdrawn: false,
                 prerelease: false,
                 nightly: None,
                 minecraft: None,

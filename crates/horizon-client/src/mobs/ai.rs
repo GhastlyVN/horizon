@@ -1813,6 +1813,7 @@ pub(crate) fn effects_from_blocks(
         w,
         level,
         events: &mut *events,
+        put_out_at: None,
     };
     let lo = start_box.min_position();
     let hi = start_box.max_position();
@@ -1874,6 +1875,7 @@ pub(crate) fn effects_from_blocks(
         w,
         level,
         events,
+        ..
     } = inside;
     // `applyAndClear` for the part's queued writes, in the collector's order,
     // in this mob's tick, until it dies.
@@ -1986,15 +1988,10 @@ fn apply_entity_write(
                 && m.species() != Species::Wither
                 && m.can_be_affected(id)
             {
-                m.extra.effects.push(crate::mobs::StoredEffect {
-                    id,
-                    duration,
-                    amplifier: i32::from(amplifier),
-                    registry_index: mod_api::__private::effect_index(effect),
-                    show_icon: true,
-                    pass_slot: None,
-                });
-                m.bump_effects_revision();
+                let mut incoming =
+                    crate::effects::EffectInstance::new(id, duration, i32::from(amplifier));
+                incoming.registry_index = mod_api::__private::effect_index(effect);
+                m.add_effect_instance(id, incoming);
             }
         }
     }
@@ -2009,6 +2006,19 @@ struct MobInside<'a, 'w, 'l> {
     w: &'a MobWorld<'w>,
     level: &'a mut DamageLevel<'l>,
     events: &'a mut Vec<MobEvent>,
+    /// The step whose blocks put the fire out.
+    put_out_at: Option<i32>,
+}
+
+impl MobInside<'_, '_, '_> {
+    /// EXTINGUISH in `step`. True when the mob burned as the step began: every block of
+    /// that step has its `runBefore(EXTINGUISH)` before the fire goes out.
+    fn put_out(&mut self, step: i32) -> bool {
+        let burning = self.m.is_on_fire() || self.put_out_at == Some(step);
+        self.put_out_at = burning.then_some(step);
+        self.m.extinguish_fire();
+        burning
+    }
 }
 
 impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
@@ -2052,7 +2062,7 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
         &mut self,
         at: horizon_core::position::BlockPos,
         state: horizon_world::registry::BlockStateId,
-        _step: i32,
+        step: i32,
         precise: bool,
         effects: &mut mod_api::InsideEffects,
     ) -> std::result::Result<(), ()> {
@@ -2099,7 +2109,7 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
         // EXTINGUISH puts it out.
         if name == "minecraft:powder_snow" {
             self.m.in_powder_snow = true;
-            if self.m.is_on_fire() && self.w.can_grief(self.m.id) {
+            if self.put_out(step) && self.w.can_grief(self.m.id) {
                 self.events.push(MobEvent::BreakBlock {
                     pos: p,
                     drop: false,
@@ -2107,7 +2117,6 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
                     breaker: None,
                 });
             }
-            self.m.extinguish_fire();
         }
         match name {
             "minecraft:cactus" => {
@@ -2146,9 +2155,12 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
                 }
             }
             // LayeredCauldronBlock.entityInside: EXTINGUISH, in this step's
-            // order against the lava cauldron's ignite above.
+            // order against the lava cauldron's ignite above. A burning mob lowers
+            // the level whatever mob_griefing says (`Entity.mayInteract`).
             "minecraft:water_cauldron" | "minecraft:powder_snow_cauldron" => {
-                self.m.extinguish_fire();
+                if self.put_out(step) {
+                    self.events.push(MobEvent::LowerCauldron { pos: p });
+                }
             }
             // WebBlock.entityInside -> makeStuckInBlock, which a
             // spider ignores for cobwebs and a wither always.
@@ -2447,7 +2459,10 @@ fn decide_mob_air(m: &mut Mob, w: &MobWorld) -> Option<MobAirDecision> {
     let water_breathing =
         m.has_effect("minecraft:water_breathing") || m.has_effect("minecraft:conduit_power");
     let nautilus = m.has_effect("minecraft:breath_of_the_nautilus");
-    let drowns = submerged && !can_breathe_under_water(m, w) && !water_breathing && !nautilus;
+    let drowns = submerged
+        && !can_breathe_under_water(m, w.entity_type_tags())
+        && !water_breathing
+        && !nautilus;
     let held = submerged && nautilus && !water_breathing;
     let max = m.max_air_supply();
     // `decreaseAirSupply` runs, and draws, only while the mob drowns.
@@ -2569,8 +2584,11 @@ pub fn type_breathes_under_water(
 /// `LivingEntity.canBreatheUnderwater`: the world's `can_breathe_under_water` tag
 /// ([`type_breathes_under_water`]), and the two overrides — a baby happy ghast and a
 /// sulfur cube with a block in its body breathe under water too.
-pub fn can_breathe_under_water(m: &Mob, w: &MobWorld) -> bool {
-    type_breathes_under_water(&m.kind, w.entity_type_tags())
+pub fn can_breathe_under_water(
+    m: &Mob,
+    tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+) -> bool {
+    type_breathes_under_water(&m.kind, tags)
         || m.species() == Species::HappyGhast && m.is_baby()
         || m.species() == Species::SulfurCube && crate::mobs::sulfur_cube::has_body(m)
 }
@@ -2747,8 +2765,7 @@ fn finish_base_tick(
     // LivingEntity.baseTick runs tickEffects after the timers count down.
     // Enderman.hurtServer can teleport even when LivingEntity rejects the
     // damage. Settle each attempt before the next effect uses its position or RNG.
-    let mods = w.mod_effects.map(|mods| (mods, Some(w)));
-    tick_effects(m, w.loop_context, level, mods, |m| {
+    tick_effects_in_world(m, w.loop_context, level, w.mod_effects, Some(w), |m| {
         hurt_teleports(m, w, events);
     });
     // Entity.applyEffectsFromBlocks runs in LivingEntity.aiStep, after
@@ -2807,11 +2824,7 @@ fn freeze_tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &
     }
     let can_freeze = can_freeze(m, w);
     let cap = crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE;
-    // FreezingMobEffect.applyEffectTick: `freezeForTicks(1)` on every tick
-    // the effect has left, then PowderSnowBlock.entityInside's own tick.
-    if freezing && can_freeze {
-        m.ticks_frozen = (m.ticks_frozen + 1).min(cap);
-    }
+    // PowderSnowBlock.entityInside adds its own tick after the effects pass.
     if in_snow && can_freeze {
         m.ticks_frozen = (m.ticks_frozen + 1).min(cap);
     } else if !can_freeze || (!in_snow && !freezing) {
@@ -4753,13 +4766,25 @@ pub(crate) fn flower_contact_effects(m: &mut Mob, w: &MobWorld) {
     );
 }
 
-/// `LivingEntity.tickEffects`: tick active effects in place, including the
-/// consequences of each effect's hurt before starting the next effect.
+#[cfg(test)]
 pub(crate) fn tick_effects(
     m: &mut Mob,
     context: &LoopContext,
     level: &mut DamageLevel<'_>,
-    mods: Option<(&dyn super::ModEffectTicks, Option<&MobWorld<'_>>)>,
+    mods: Option<&dyn super::ModEffectTicks>,
+    after_hurt: impl FnMut(&mut Mob),
+) {
+    tick_effects_in_world(m, context, level, mods, None, after_hurt);
+}
+
+/// `LivingEntity.tickEffects`: tick active effects in place, including the
+/// consequences of each effect's hurt before starting the next effect.
+fn tick_effects_in_world(
+    m: &mut Mob,
+    context: &LoopContext,
+    level: &mut DamageLevel<'_>,
+    mods: Option<&dyn super::ModEffectTicks>,
+    world: Option<&MobWorld<'_>>,
     mut after_hurt: impl FnMut(&mut Mob),
 ) {
     // LivingEntity.tickEffects ticks each active effect with the mob's list
@@ -4808,6 +4833,16 @@ pub(crate) fn tick_effects(
         // A refused mod effect is left at 0 ticks for the retain below.
         let mut expired = false;
         match effect {
+            // FreezingMobEffect.applyEffectTick runs even on the last tick.
+            // LivingEntity.aiStep can then thaw the mob if the effect expired.
+            "minecraft:freezing"
+                if (infinite || count > 0) && world.is_some_and(|w| can_freeze(m, w)) =>
+            {
+                m.ticks_frozen = m
+                    .ticks_frozen
+                    .wrapping_add(1)
+                    .min(crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
+            }
             // PoisonMobEffect.applyEffectTick: hurts any mob above 1 HP. Only
             // `canBeAffected` (asked by addEffect) keeps poison off an undead
             // mob; one loaded with it from its saved data is hurt (#20836).
@@ -4850,7 +4885,7 @@ pub(crate) fn tick_effects(
                 if !infinite && m.extra.effects[pos].duration <= 0 {
                     continue;
                 }
-                if let Some((mods, world)) = mods
+                if let Some(mods) = mods
                     && let Some(index) = m.extra.effects[pos].registry_index
                 {
                     m.mod_effect_ticks = m.mod_effect_ticks.wrapping_add(1);
@@ -4889,6 +4924,8 @@ pub(crate) fn tick_effects(
                 m.extra.effects[pos] = super::StoredEffect::from_instance(effect, &hidden);
                 m.extra.effects[pos].pass_slot = Some(slot);
                 m.bump_effects_revision();
+                // onEffectUpdated: the promoted effect's own modifiers.
+                super::finalize::add_effect_modifiers(m, effect, hidden.amplifier);
                 if !structural_edit {
                     revision = m.effects_revision;
                 }
@@ -4928,7 +4965,7 @@ pub(crate) fn tick_effects(
         }
         // `MobEffectEvent.Expired`: canceling the expiry keeps the effect.
         let mut cancel = false;
-        if let Some((mods, _)) = mods
+        if let Some(mods) = mods
             && let Some(index) = e.registry_index
         {
             mods.effect_expired(mob_id, index, e.amplifier, &mut cancel);
@@ -7909,6 +7946,51 @@ mod burn_and_rose_tests {
         assert!(ran, "vanilla data is missing");
     }
 
+    /// `LayeredCauldronBlock.entityInside`: a burning mob takes one level out of the cauldron
+    /// that puts it out, without `mob_griefing` too (`Entity.mayInteract`). Every powder snow
+    /// block it touches in one step melts (`StepBasedCollector`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_burning_zombie_lowers_a_cauldron_and_melts_all_the_snow_it_touches() {
+        for (block, griefing, x) in [
+            ("minecraft:water_cauldron", false, 0.5),
+            ("minecraft:powder_snow", true, 1.0),
+        ] {
+            let build =
+                move |world: &mut crate::world::World,
+                      registry: &horizon_world::registry::BlockRegistry| {
+                    build_with(block)(world, registry);
+                    let state = registry.default_state(block).unwrap();
+                    world.set(1, 64, 0, state).unwrap();
+                };
+            let ran = crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+                let mut w = w.clone();
+                w.mob_griefing = griefing;
+                let mut m = zombie(types);
+                m.position.x = x;
+                m.previous = m.position;
+                m.ignite_for_ticks(100);
+                let (mut lr, mut events) = (crate::health::TestLevel::new(7), Vec::new());
+                effects_from_blocks(&mut m, &w, &mut lr.level(), &mut events);
+                effects_from_blocks(&mut m, &w, &mut lr.level(), &mut events);
+                let changed: Vec<_> = (events.iter())
+                    .filter_map(|e| match e {
+                        MobEvent::LowerCauldron { pos } => Some(("lower", *pos)),
+                        MobEvent::BreakBlock { pos, .. } => Some(("melt", *pos)),
+                        _ => None,
+                    })
+                    .collect();
+                if griefing {
+                    assert_eq!(changed, [("melt", [0, 64, 0]), ("melt", [1, 64, 0])]);
+                } else {
+                    assert_eq!(changed, [("lower", [0, 64, 0])]);
+                }
+                assert_eq!(m.fire_ticks, 0);
+            });
+            assert!(ran, "vanilla data is missing");
+        }
+    }
+
     /// `WitherRoseBlock.entityInside` tests the world difficulty and
     /// `isInvulnerableTo(wither)`, not the regional difficulty of a fresh
     /// chunk and not the hit timer: a golem that was just hurt still gets it.
@@ -9648,25 +9730,25 @@ mod freeze_tests {
                 }
                 // FreezingMobEffect: out of powder snow it adds one frozen tick
                 // a tick, holds the thaw, and a fully frozen hit is 1.5.
-                let pig = |effect: bool| {
+                let pig = |duration: i32| {
                     let kind = Arc::new(types.types["minecraft:pig"].clone());
                     let mut m = Mob::new(1, kind, Vec3::new(10.5, 64.0, 10.5), 0.0);
                     m.ticks_frozen = 139;
-                    if effect {
-                        m.add_effect("minecraft:freezing", 100, 0);
+                    if duration > 0 {
+                        m.add_effect("minecraft:freezing", duration, 0);
                     }
                     m.age = 40;
                     let start = m.health;
-                    freeze_tick(
-                        &mut m,
-                        w,
-                        &mut crate::health::TestLevel::new(0).level(),
-                        &mut Vec::new(),
-                    );
+                    let mut level = crate::health::TestLevel::new(0);
+                    let mut events = Vec::new();
+                    base_tick(&mut m, w, &mut level.level(), &mut events);
+                    freeze_tick(&mut m, w, &mut level.level(), &mut events);
                     (m.ticks_frozen, start - m.health)
                 };
-                assert_eq!(pig(false), (137, 0.0));
-                assert_eq!(pig(true), (140, 1.5));
+                assert_eq!(pig(0), (137, 0.0));
+                assert_eq!(pig(100), (140, 1.5));
+                // The last tick takes 139 to 140, then the pig thaws by two.
+                assert_eq!(pig(1), (138, 0.0));
                 // SulfurCube.canFreeze: a cube carrying a block in its body does
                 // not freeze; without one it freezes and takes the 1.
                 assert_eq!(
@@ -9883,7 +9965,7 @@ mod hidden_speed_causal_tests {
                 &mut m,
                 crate::test_resources::server_loop_context(),
                 &mut crate::health::TestLevel::new(0).level(),
-                Some((&cancel, None)),
+                Some(&cancel),
                 |_| {},
             );
             assert_eq!(cancel.0.get(), 1);

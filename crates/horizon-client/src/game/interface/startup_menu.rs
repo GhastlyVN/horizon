@@ -515,6 +515,7 @@ pub(super) fn spawn_loader(
                     let prepared = root.prepared().to_path_buf();
                     super::resource_load::load_resources_with_source(
                         root,
+                        Some(&mod_sources),
                         super::pack_finders::data_packs(&mod_sources),
                         world.as_deref(),
                         &vanilla_root,
@@ -551,7 +552,13 @@ impl Loading {
             loop {
                 match self.receiver.try_recv() {
                     Ok(LoaderMsg::Ui(gui, root, source)) => self.set_ui(gui, root, source),
-                    Ok(LoaderMsg::Done(result)) => {
+                    Ok(LoaderMsg::Done(mut result)) => {
+                        // Not for a generation that `restart_menu_resources` replaces.
+                        if !self.menu.reload_packs
+                            && let (Ok(loaded), Some(renderer)) = (&mut result, &self.renderer)
+                        {
+                            loaded.upload_textures(renderer);
+                        }
                         self.loaded = Some(result);
                         self.delivered = true;
                         break;
@@ -1473,15 +1480,17 @@ impl Loading {
             horizon_client::ui_theme::draw_boot(
                 &self.boot,
                 batch,
-                // The boot sound is a Horizon extra; a fork without them boots silent.
-                if cfg!(feature = "horizon-extras") {
-                    self.settings.master_volume
-                } else {
-                    0.0
-                },
+                self.boot_volume(),
                 &self.vanilla_root,
                 &self.settings.sound_device,
             );
+            if cfg!(feature = "horizon-extras") {
+                horizon_client::ui_theme::draw_boot_log(
+                    &self.boot,
+                    batch,
+                    &horizon_client::logging::recent_lines(),
+                );
+            }
             return;
         };
         // Players can also take over after a mouse tab switch, before another key.
@@ -1606,6 +1615,10 @@ impl Loading {
             return Ok(());
         }
         if let Some(Ok(loaded)) = &mut self.loaded {
+            // Dropping an upload waits for it: the menu draws on until it is done.
+            if (loaded.renderer_upload.as_ref()).is_some_and(|upload| !upload.is_finished()) {
+                return Ok(());
+            }
             if let Some(loader) = &loaded.rest_loader
                 && !loader.ready()?
             {

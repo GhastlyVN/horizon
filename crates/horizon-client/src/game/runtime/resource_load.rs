@@ -608,9 +608,15 @@ pub(super) fn take_modified_attribute_rows(
     }
 }
 
-/// The synchronous launch loads both phases; an ordinary launch returns the
-/// core bundle while the rest worker keeps loading. `launch_world`: the world
-/// the launch opens, whose data is preloaded meanwhile.
+/// Load a prepared root without a mod selection. Keep this entry point available
+/// to native mods even when the game itself uses the source-aware loader.
+#[cfg_attr(
+    not(any(test, feature = "commands-bench", feature = "mob-tick-bench")),
+    expect(
+        dead_code,
+        reason = "native mods can declare this loader as an internal"
+    )
+)]
 pub(super) fn load_resources(
     resolved: horizon_assets::resource_source::ResourceRoot,
     additional_data: Vec<Arc<horizon_client::datapack::DataPack>>,
@@ -625,6 +631,7 @@ pub(super) fn load_resources(
 ) -> Result<Loaded> {
     load_resources_with_source(
         resolved,
+        None,
         additional_data,
         launch_world,
         vanilla_root,
@@ -671,8 +678,12 @@ fn persistent_registry_namespaces<'a>(
     horizon_client::save::level_mods::mod_namespaces(names)
 }
 
+/// The synchronous launch loads both phases; an ordinary launch returns the
+/// core bundle while the rest worker keeps loading. `launch_world`: the world
+/// the launch opens, whose data is preloaded meanwhile.
 pub(super) fn load_resources_with_source(
     mut resolved: horizon_assets::resource_source::ResourceRoot,
+    mod_sources: Option<&mods::ModsState>,
     additional_data: Vec<Arc<horizon_client::datapack::DataPack>>,
     launch_world: Option<&str>,
     vanilla_root: &std::path::Path,
@@ -964,6 +975,8 @@ pub(super) fn load_resources_with_source(
     // The block entity renderer's face visibility: the meshes' own, whose
     // shapes already hold their faces, not a second load of the same tables.
     let visibility = pack.context.tables.visibility.clone();
+    // Capture the owning load's registrations and switches before handing off to the worker.
+    let conditions = world_rest::initial_conditions(resolved.prepared(), mod_sources)?;
     let rest_loader = if menu {
         let resources = resources.clone();
         let resource_root = resolved.clone();
@@ -977,6 +990,7 @@ pub(super) fn load_resources_with_source(
                 let _step = startup::step("rest");
                 let rest = world_rest::load_world_rest(
                     &resource_root,
+                    conditions,
                     &resources,
                     &assets,
                     behaviour_sources.as_ref(),
@@ -1011,6 +1025,7 @@ pub(super) fn load_resources_with_source(
     } else {
         let rest = world_rest::load_world_rest(
             &resolved,
+            conditions,
             &resources,
             &assets,
             behaviour_sources.as_ref(),
@@ -1028,11 +1043,12 @@ pub(super) fn load_resources_with_source(
         None
     };
     // The world tables load (above) while the handoff's CPU work is done: the
-    // world renderer's textures beside the game's own tables. A failure here
-    // waits for the tail, so no tail worker outlives its pack-loader generation.
+    // world renderer's textures, the item glint's layout and the sound events
+    // beside the game's own tables, so the menu keeps moving (#27765). A failure
+    // here waits for the tail, so no tail worker outlives its pack-loader generation.
     let prepared_at = Instant::now();
-    let (game_cpu, renderer_cpu) = if menu {
-        let (game_cpu, renderer_cpu) = std::thread::scope(|scope| {
+    let (game_cpu, renderer_cpu, sounds) = if menu {
+        let (game_cpu, renderer_cpu, sounds) = std::thread::scope(|scope| {
             // A role with no window never uploads these textures (a server
             // prepares none); `build_renderer` prepares its own when handed none.
             let textures = (!headless).then(|| {
@@ -1042,10 +1058,38 @@ pub(super) fn load_resources_with_source(
                     })
                 })
             });
+            let glint = (!headless).then(|| {
+                Step::spawn(scope, parallel, "glint", || {
+                    startup::time("handoff.item_glint", || {
+                        // `build_renderer` asks again, and reports a failure.
+                        let _ = pack.item_renderer.prepare_glint_atlas(
+                            horizon_client::hud::atlas_limit(),
+                            (
+                                settings.file.int("textureFiltering"),
+                                settings.file.int("maxAnisotropyBit"),
+                            ),
+                        );
+                    })
+                })
+            });
+            let sounds = (!headless).then(|| {
+                Step::spawn(scope, parallel, "sounds", || {
+                    startup::time("handoff.sounds", || {
+                        horizon_client::sound_events::SoundRegistry::load(&pack.source)
+                    })
+                })
+            });
             let game_cpu = startup::time("handoff.game_cpu", || {
                 GameCpuResources::load(&resolved, entity_models.as_deref())
             });
-            (game_cpu, textures.map(|textures| textures.join()))
+            if let Some(glint) = glint {
+                glint.join();
+            }
+            (
+                game_cpu,
+                textures.map(|textures| textures.join()),
+                sounds.map(|sounds| sounds.join()),
+            )
         });
         let game_cpu = match game_cpu {
             Ok(game_cpu) => game_cpu,
@@ -1060,9 +1104,9 @@ pub(super) fn load_resources_with_source(
             "Horizon: handoff CPU resources prepared on worker in {} ms",
             prepared_at.elapsed().as_millis()
         );
-        (Some(game_cpu), renderer_cpu)
+        (Some(game_cpu), renderer_cpu, sounds)
     } else {
-        (None, None)
+        (None, None, None)
     };
     // The client reload listeners register once before any prepare runs (no
     // game exists yet) and prepare here beside the rest of the load, against
@@ -1088,6 +1132,8 @@ pub(super) fn load_resources_with_source(
         game_cpu,
         entity_models,
         renderer_cpu,
+        renderer_upload: None,
+        sounds,
         root,
         pack_error,
         resources,
@@ -1144,8 +1190,9 @@ pub(super) fn prepare_caches(
     let selected_root =
         packs::startup_root(&vanilla_root, &settings.resource_packs, &[], &options.mods)
             .or_else(|_| mods::content_root(&vanilla_root, &options.mods))?;
-    let loaded = load_resources(
+    let loaded = load_resources_with_source(
         selected_root,
+        Some(&options.mods),
         pack_finders::data_packs(&options.mods),
         None,
         &vanilla_root,
@@ -1154,7 +1201,7 @@ pub(super) fn prepare_caches(
         false,
         mods::LoadRole::startup(options.execution_role),
         &Progress::new(),
-        &mut |_, _| {},
+        &mut |_, _, _| {},
     )?;
     // Finish the data file first: `sync_data` fingerprints the resources root for the
     // recipe snapshot's key, top-level files included, so a `horizon-data.bin` created

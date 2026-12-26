@@ -308,7 +308,7 @@ impl LanHost {
         self.broken.append(&mut r.broken);
         self.commands.append(&mut r.commands);
         self.deferred_commands.append(&mut r.deferred_commands);
-        self.quiet.extend(r.quiet.drain(..));
+        self.quiet.append(&mut r.quiet);
         self.ender_pearls.append(&mut r.ender_pearls);
     }
 
@@ -328,7 +328,7 @@ impl LanHost {
         self.broken.append(&mut r.broken);
         self.commands.append(&mut r.commands);
         self.deferred_commands.append(&mut r.deferred_commands);
-        self.quiet.extend(r.quiet.drain(..));
+        self.quiet.append(&mut r.quiet);
         self.ender_pearls.append(&mut r.ender_pearls);
     }
 }
@@ -1135,7 +1135,7 @@ pub(super) fn mob_meta_sync(
                 meta.push((
                     17,
                     serializer::RESOLVABLE_PROFILE,
-                    Value::Profile(profile.clone()),
+                    Value::Profile(Box::new(profile.clone())),
                 ));
             }
             if e.immovable {
@@ -1629,6 +1629,7 @@ impl Game<'_> {
             &biome_names,
             &registry,
         );
+        encoder.blocks = Some(self.pack.assets.registry);
         encoder.tables = Some(
             self.save
                 .tables
@@ -2226,11 +2227,16 @@ impl Game<'_> {
         };
         let tree = self.advancement_tree();
         let path = super::stats::player_json(&self.world_root, "advancements", uuid);
-        let saved = super::stats::read_advancements_json(&path);
+        let saved = super::stats::load_advancements_json(&path);
         let Some(host) = self.lan.as_mut() else {
             return;
         };
-        if let Some(json) = saved {
+        if saved.is_err() {
+            let _ = host
+                .hub
+                .update_guest(conn, |g| g.advancements_read_failed = true);
+        }
+        if let Ok(Some(json)) = saved {
             let _ = host.hub.update_guest(conn, |g| {
                 let mut progress = horizon_client::advancements::Progress::from_json(&json);
                 // PlayerAdvancements.applyFrom: advancements this server lacks are dropped.
@@ -2508,9 +2514,11 @@ impl Game<'_> {
             e.needs_sync = d.needs_sync;
             e.vertical_collision = d.vertical_collision;
             e.horizontal_collision = d.horizontal_collision;
-            // Entity.DATA_SHARED_FLAGS_ID: glowing 0x40 (the Glowing tag).
-            if self.tracked_entity_glowing(d.id) {
-                e.meta.push((0, serializer::BYTE, Value::Byte(0x40)));
+            // Entity.DATA_SHARED_FLAGS_ID: on fire 1, glowing 0x40 (the Glowing tag).
+            let flags = i8::from(d.fire_ticks > 0)
+                | i8::from(self.tracked_entity_glowing(d.id)) << 6;
+            if flags != 0 {
+                e.meta.push((0, serializer::BYTE, Value::Byte(flags)));
             }
             // Entity.DATA_NO_GRAVITY: Entity.isNoGravity.
             if d.no_gravity {
@@ -2846,6 +2854,15 @@ impl Game<'_> {
                         host.hub.former_names.insert(uuid, old.name);
                     }
                     self.lan_guest_joined(conn, entities, spawn);
+                    if self
+                        .lan
+                        .as_ref()?
+                        .hub
+                        .guest(conn)
+                        .is_none_or(|g| g.disconnect_pending)
+                    {
+                        continue;
+                    }
                     // PlayerList.placeNewPlayer: the joined player is added
                     // to the nameToIdCache (and the file saved), on an
                     // integrated server's joins as on a dedicated one's, so
@@ -3717,12 +3734,17 @@ impl Game<'_> {
         let owner = host.owner.as_mut();
         let tick = host.hub.ticks;
         let (guests, provenance) = host.hub.provenance_parts();
-        let Some((known, uuid, name)) = guests.update_connection(conn, |g| {
+        let Some(loaded) = guests.update_connection(conn, |g| {
             // PlayerList.loadPlayerData: the owner gets the world's player file,
             // everyone else their own.
             let known = match owner.filter(|o| o.uuid == g.uuid) {
-                Some(o) => playerdata::load_owner(g, &root, o.saved.take().as_deref(), &prototypes),
-                None => playerdata::load_disk(g, &root, &prototypes, provenance.is_some()),
+                Some(o) => {
+                    let known =
+                        playerdata::try_load_owner(g, &root, o.saved.as_deref(), &prototypes)?;
+                    o.saved = None;
+                    known
+                }
+                None => playerdata::try_load_disk(g, &root, &prototypes, provenance.is_some())?,
             };
             // ServerRecipeBook.loadUntrusted: recipes the manager does not have are dropped.
             g.recipe_book.recipes.retain(|r| recipe_index.contains(r));
@@ -3743,9 +3765,18 @@ impl Game<'_> {
             }
             // PlayerEvent.LoadFromFile: the player's data is read and applied,
             // the player not yet placed.
-            (known, g.uuid, g.name.clone())
+            Ok((known, g.uuid, g.name.clone()))
         }) else {
             return;
+        };
+        let (known, uuid, name) = match loaded {
+            Ok(player) => player,
+            Err(error) => {
+                let reason = playerdata::load_failure(error);
+                host.hub
+                    .kick(conn, horizon_protocol::text::literal(&reason));
+                return;
+            }
         };
         self.initialize_server_player(uuid, conn);
         self.native_player_load_from_file(uuid, &name, &playerdata::directory(&root));
@@ -8544,3 +8575,5 @@ mod spawn_location_hook_tests {
 
 #[cfg(test)]
 mod no_gravity_sync_tests;
+#[cfg(test)]
+mod on_fire_sync_tests;
