@@ -227,7 +227,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      fork_sha: ${{ steps.fork.outputs.sha }}
     defaults:
       run:
         shell: bash
@@ -244,6 +246,9 @@ jobs:
           ref: main
           persist-credentials: false
           clean: true
+      - id: fork
+        name: Record the fork commit being built
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -375,6 +380,38 @@ jobs:
             echo "::error::the zip has no horizon-windows-x64/horizon-client.exe"; exit 1
           fi
 
+      - name: Stage the unsigned archive
+        run: |
+          mkdir -p dist
+          cp ../upstream-source/dist/horizon-windows-x64.zip dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elyby-nightly-windows
+          path: dist/horizon-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  # Holds the signing key and write access, on a fresh runner that never ran upstream code.
+  publish:
+    needs: [detect, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.fork_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: elyby-nightly-windows
+          path: dist
+
       - name: Sign both the Nightly channel and its exact version
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
@@ -382,14 +419,17 @@ jobs:
           NIGHTLY_VERSION: ${{ needs.detect.outputs.version }}
         run: |
           set -euo pipefail
-          bash tools/ci/sign_release.sh elyby-nightly ../upstream-source/dist/horizon-windows-x64.zip
+          bash tools/ci/sign_release.sh elyby-nightly dist/horizon-windows-x64.zip
+
+      # Compiling starts only after signing, so no build script shares a runner with the key first.
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Verify the signatures exactly as the launcher does
         run: |
           set -euo pipefail
-          cargo run --locked --quiet -p horizon-release-sign -- verify --tag elyby-nightly ../upstream-source/dist
+          cargo run --locked --quiet -p horizon-release-sign -- verify --tag elyby-nightly dist
           cargo run --locked --quiet -p horizon-release-sign -- verify \
-            --tag elyby-nightly --nightly-version "$NIGHTLY_VERSION" ../upstream-source/dist
+            --tag elyby-nightly --nightly-version "$NIGHTLY_VERSION" dist
 
       - name: Publish the dated Nightly and move the current channel tag
         env:
@@ -402,7 +442,7 @@ jobs:
         run: |
           set -euo pipefail
           fork_sha=$(git rev-parse HEAD)
-          dist=../upstream-source/dist
+          dist=dist
           cat > "$dist/nightly-notes.md" <<EOF
           $TITLE â€” Ely.by-enabled Windows build from upstream source.
 
