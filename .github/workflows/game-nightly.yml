@@ -225,7 +225,7 @@ jobs:
     needs: detect
     if: github.event_name != 'pull_request' && needs.detect.outputs.build == 'true'
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
     outputs:
