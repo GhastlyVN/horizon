@@ -190,7 +190,8 @@ jobs:
           fi
   parity:
     needs: parity-scope
-    if: needs.parity-scope.outputs.run == 'true'
+    # Only upstream has the horizon-game runners; elsewhere the job would stay queued.
+    if: github.repository == 'horizon-rust/horizon' && needs.parity-scope.outputs.run == 'true'
     uses: ./.github/workflows/parity.yml
     with:
       base: ${{ github.event.pull_request.base.sha }}
