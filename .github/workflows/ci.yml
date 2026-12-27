@@ -98,8 +98,11 @@ jobs:
       - name: Check formatting and lint
         if: steps.rust.outputs.required != 'false'
         run: |
+          trap 'grep -E "^(error|warning)|: (error|warning)" lint.log | head -9 | while read -r l; do echo "::error::$l"; done' EXIT
+          exec > >(tee lint.log) 2>&1
+          cargo +stable --version
           cargo +stable fmt --all -- --check
-          cargo +stable clippy --workspace --all-targets -- -D warnings
+          cargo +stable clippy --workspace --all-targets --message-format=short -- -D warnings
           # The server build (released as horizon-engine): the game without sound or controllers.
           cargo +stable clippy -p horizon-client --all-targets --no-default-features -- -D warnings
       # Libraries, binaries and integration tests, then doc tests: not the ~275 examples, which clippy above already
