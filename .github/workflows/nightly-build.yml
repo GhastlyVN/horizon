@@ -74,6 +74,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   pick:
+    # Needs a green parity-main, which only upstream's own runner can give; the fork ships game-nightly.yml instead.
+    if: github.repository == 'horizon-rust/horizon'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
