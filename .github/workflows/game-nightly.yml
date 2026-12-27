@@ -395,6 +395,8 @@ jobs:
   # Holds the signing key, on a fresh runner that never compiles anything.
   sign:
     needs: [detect, build]
+    # Only main may enter; keep the signing key as a secret of this environment.
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
