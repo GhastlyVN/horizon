@@ -1,0 +1,26 @@
+name: launcher-next (experimental)
+on:
+  push:
+    branches: ["experiment/launcher-next"]
+    paths: ["launcher-next/**", ".github/workflows/launcher-next.yml"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: launcher-next
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: horizon-next-windows
+          path: launcher-next/target/release/horizon-next.exe
+          if-no-files-found: error
