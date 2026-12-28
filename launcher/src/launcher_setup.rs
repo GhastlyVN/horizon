@@ -199,6 +199,7 @@ impl Launcher {
             build_import_origin: None,
             build_import_dropped: false,
             held: held_update_dialog::Held::new(cx),
+            update_focus: update_popup::Focus::new(cx),
             build_import_focus: cx.focus_handle(),
             build_import_cancel_focus: cx.focus_handle().tab_stop(true),
             build_import_trust_focus: cx.focus_handle().tab_stop(true),

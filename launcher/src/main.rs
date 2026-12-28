@@ -405,6 +405,7 @@ struct Launcher {
     build_import_trust_focus: FocusHandle,
     /// Instances held back from a newer build their mods don't load on (`held_update_dialog`).
     held: held_update_dialog::Held,
+    update_focus: update_popup::Focus,
     /// Native mods (`native_mods`, on the Mods page): the build's step while it runs, why it
     /// failed, and the warning before a build while it is open, with the mods it names.
     native_step: Option<String>,

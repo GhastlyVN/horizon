@@ -3,30 +3,54 @@
 
 use super::*;
 
+#[derive(Debug, PartialEq)]
 enum Offer {
     Game(String),
     Launcher(String),
 }
 
+/// What to ask about. `launcher` is a downloaded launcher update; `game` a newer game build that
+/// this launcher could download now (`None` on a first start or while one is downloading).
+fn choose(launcher: Option<&str>, game: Option<&str>, dismissed: &[String]) -> Option<Offer> {
+    let new = |tag: &&str| !dismissed.iter().any(|d| d == tag);
+    launcher
+        .filter(new)
+        .map(|tag| Offer::Launcher(tag.to_owned()))
+        .or_else(|| game.filter(new).map(|tag| Offer::Game(tag.to_owned())))
+}
+
+/// The popup's keyboard focus: kept inside it while it is open.
+pub(crate) struct Focus {
+    popup: FocusHandle,
+    later: FocusHandle,
+    now: FocusHandle,
+}
+
+impl Focus {
+    pub(crate) fn new(cx: &mut Context<Launcher>) -> Self {
+        Self {
+            popup: cx.focus_handle(),
+            later: cx.focus_handle().tab_stop(true),
+            now: cx.focus_handle().tab_stop(true),
+        }
+    }
+}
+
 impl Launcher {
     fn update_offer(&self) -> Option<Offer> {
-        let new = |tag: &String| !self.settings.dismissed_updates.contains(tag);
-        if matches!(self.self_update, SelfUpdate::Ready(_)) {
-            if let Some(release) = self.updates.launcher.as_ref().filter(|r| new(&r.tag)) {
-                return Some(Offer::Launcher(release.tag.clone()));
-            }
-        }
+        let launcher = matches!(self.self_update, SelfUpdate::Ready(_))
+            .then(|| self.updates.launcher.as_ref().map(|r| r.tag.as_str()))
+            .flatten();
         // Not on a first start (nothing installed yet), nor while a download is under way, nor
         // when the player asked for new versions to install by themselves.
-        if self.settings.auto_install()
+        let quiet = self.settings.auto_install()
             || self.installed.is_empty()
             || self.installing.is_some()
-            || !self.install_queue.is_empty()
-        {
-            return None;
-        }
-        let release = self.updates.horizon.as_ref().filter(|r| new(&r.tag))?;
-        Some(Offer::Game(release.tag.clone()))
+            || !self.install_queue.is_empty();
+        let game = (!quiet)
+            .then(|| self.updates.horizon.as_ref().map(|r| r.tag.as_str()))
+            .flatten();
+        choose(launcher, game, &self.settings.dismissed_updates)
     }
 
     fn dismiss_update(&mut self, tag: &str) {
@@ -38,19 +62,48 @@ impl Launcher {
         self.save_settings();
     }
 
-    pub(crate) fn update_popup(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(crate) fn update_popup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let t = self.theme;
         let offer = self.update_offer()?;
+        if !self.update_focus.popup.contains_focused(window, cx) {
+            window.focus(&self.update_focus.popup, cx);
+        }
         let (tag, what, launcher) = match offer {
             Offer::Game(tag) => (tag.clone(), tag, false),
             Offer::Launcher(tag) => (tag.clone(), tag, true),
         };
-        let (later, now) = (tag.clone(), tag);
+        let (later, escaped) = (tag.clone(), tag);
         Some(
             div()
+                .track_focus(&self.update_focus.popup)
+                .tab_group()
+                .tab_stop(false)
                 .absolute()
                 .inset_0()
                 .occlude()
+                .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => this.dismiss_update(&escaped),
+                        "tab" => {
+                            KEYBOARD.store(true, Ordering::Relaxed);
+                            let focus = &this.update_focus;
+                            // Two buttons: Tab and Shift+Tab both go to the other one.
+                            let next = if focus.later.is_focused(window) {
+                                focus.now.clone()
+                            } else {
+                                focus.later.clone()
+                            };
+                            window.focus(&next, cx);
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -79,6 +132,7 @@ impl Launcher {
                                 .gap(px(8.))
                                 .child(
                                     button("update-popup-later", tr("Later"), Kind::Ghost, &t)
+                                        .track_focus(&self.update_focus.later)
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, _, cx| {
                                                 this.dismiss_update(&later);
@@ -88,16 +142,15 @@ impl Launcher {
                                 )
                                 .child(
                                     button("update-popup-now", tr("Update now"), Kind::Primary, &t)
+                                        .track_focus(&self.update_focus.now)
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, _, cx| {
                                                 if launcher {
                                                     this.apply_launcher_update(cx);
                                                 } else {
-                                                    // A failure shows where installs show theirs.
+                                                    // The popup hides while it downloads, and
+                                                    // asks again if the download fails.
                                                     this.install_update();
-                                                    this.settings
-                                                        .dismissed_updates
-                                                        .push(now.clone());
                                                 }
                                                 cx.notify();
                                             },
@@ -106,5 +159,30 @@ impl Launcher {
                         ),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{choose, Offer};
+
+    #[test]
+    fn a_version_put_off_is_not_asked_about_again() {
+        let off = vec!["v1".to_owned()];
+        assert_eq!(choose(None, Some("v1"), &off), None);
+        assert_eq!(
+            choose(None, Some("v2"), &off),
+            Some(Offer::Game("v2".into()))
+        );
+        assert_eq!(
+            choose(Some("launcher@0.3.1"), Some("v2"), &off),
+            Some(Offer::Launcher("launcher@0.3.1".into()))
+        );
+        // A put-off launcher update leaves the game's to be asked about.
+        let off = vec!["launcher@0.3.1".to_owned()];
+        assert_eq!(
+            choose(Some("launcher@0.3.1"), Some("v2"), &off),
+            Some(Offer::Game("v2".into()))
+        );
     }
 }
