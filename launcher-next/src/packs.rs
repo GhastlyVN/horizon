@@ -636,13 +636,14 @@ sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     fn registry(dir: &Path, pack_name: &str, options: &str, mod_bytes: &[u8]) -> Vec<Value> {
         let hmod = dir.join("coords_hud.hmod");
         fs::write(&hmod, mod_bytes).unwrap();
+        let mod_sha = core::sha256_hex(mod_bytes);
         let hpack = dir.join(pack_name);
         let mut zip = zip::ZipWriter::new(fs::File::create(&hpack).unwrap());
         let o = zip::write::SimpleFileOptions::default();
         zip.start_file(MANIFEST, o).unwrap();
         write!(
             zip,
-            "format = 1\nid = \"cozy\"\nname = \"Cozy\"\nversion = \"1.0.0\"\ngame = \"26.4.1\"\n[[mods]]\nid = \"coords_hud\"\nversion = \"0.1.0\"\nsha256 = \"{SHA_A}\"\non = false\n"
+            "format = 1\nid = \"cozy\"\nname = \"Cozy\"\nversion = \"1.0.0\"\ngame = \"26.4.1\"\n[[mods]]\nid = \"coords_hud\"\nversion = \"0.1.0\"\nsha256 = \"{mod_sha}\"\non = false\n"
         )
         .unwrap();
         zip.start_file("overrides/options.txt", o).unwrap();
@@ -654,7 +655,7 @@ sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         vec![
             json!({"id": "coords_hud", "kind": "mod", "name": "Coords", "versions": [{
                 "version": "0.1.0", "published": "2026-12-28",
-                "file": {"name": "coords_hud.hmod", "url": "test://hmod", "sha256": SHA_A}
+                "file": {"name": "coords_hud.hmod", "url": "test://hmod", "sha256": mod_sha}
             }]}),
             json!({"id": "cozy", "kind": "modpack", "name": "Cozy", "versions": [{
                 "version": pack_name.trim_start_matches("cozy-").trim_end_matches(".hpack"),
