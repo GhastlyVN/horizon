@@ -33,6 +33,9 @@ pub fn root() -> PathBuf {
 pub fn game_dir() -> PathBuf {
     root().join("game")
 }
+pub fn versions_dir() -> PathBuf {
+    root().join("versions")
+}
 
 pub fn fetch(url: &str) -> R<Vec<u8>> {
     if !url.starts_with("https://") {
@@ -48,12 +51,20 @@ pub fn fetch(url: &str) -> R<Vec<u8>> {
     Ok(data)
 }
 fn json_at(url: &str) -> R<Value> {
-    Ok(serde_json::from_slice(&fetch(url)?)?)
+    let mut data = Vec::new();
+    ureq::get(url)
+        .set("User-Agent", "horizon-next")
+        .timeout(std::time::Duration::from_secs(30))
+        .call()?
+        .into_reader()
+        .take(1 << 26)
+        .read_to_end(&mut data)?;
+    Ok(serde_json::from_slice(&data)?)
 }
 fn text(v: &Value) -> R<&str> {
     v.as_str().ok_or_else(|| "Dữ liệu thiếu trường".into())
 }
-fn sha256(data: &[u8]) -> String {
+pub fn sha256_hex(data: &[u8]) -> String {
     Sha256::digest(data)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -86,39 +97,89 @@ pub fn signed_digest(sums: &[u8], signature: &str) -> R<String> {
     if !trusted_signature(&message, signature, &KEYS) {
         return Err("Chữ ký bản Nightly không hợp lệ".into());
     }
-    std::str::from_utf8(sums)?
+    let digest = std::str::from_utf8(sums)?
         .lines()
         .find_map(|l| {
             l.split_once("  ")
                 .filter(|(_, n)| *n == ASSET)
-                .map(|(d, _)| d.to_owned())
+                .map(|(d, _)| d.to_ascii_lowercase())
         })
-        .ok_or_else(|| "SHA256SUMS thiếu file Windows".into())
+        .ok_or("SHA256SUMS thiếu file Windows")?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("SHA256SUMS có SHA-256 không hợp lệ".into());
+    }
+    Ok(digest)
 }
 
-fn unzip(data: &[u8], to: &Path) -> R<()> {
+pub fn unzip(data: &[u8], to: &Path) -> R<()> {
     // `extract` rejects entries that would land outside `to`.
     zip::ZipArchive::new(std::io::Cursor::new(data))?.extract(to)?;
     Ok(())
 }
 
-pub fn install() -> R<PathBuf> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Channel {
+    pub digest: String,
+    pub name: String,
+}
+
+fn release_name() -> Option<String> {
+    let v = json_at("https://api.github.com/repos/GhastlyVN/horizon/releases/tags/elyby-nightly").ok()?;
+    v["name"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// The newest signed Nightly: what it is called and the SHA-256 of its Windows zip.
+pub fn channel() -> R<Channel> {
     let sums = fetch(&format!("{CHANNEL}SHA256SUMS"))?;
-    let digest = signed_digest(
-        &sums,
-        std::str::from_utf8(&fetch(&format!("{CHANNEL}SHA256SUMS.sig"))?)?,
-    )?;
-    let folder = root().join("versions").join(&digest[..16]);
+    let sig = fetch(&format!("{CHANNEL}SHA256SUMS.sig"))?;
+    let digest = signed_digest(&sums, std::str::from_utf8(&sig)?)?;
+    Ok(Channel {
+        digest,
+        name: release_name().unwrap_or_else(|| "Ely.by Nightly".into()),
+    })
+}
+
+pub fn nightly_installed(digest: &str) -> bool {
+    digest.len() >= 16
+        && versions_dir()
+            .join(&digest[..16])
+            .join(".complete")
+            .is_file()
+}
+
+fn install_channel(ch: &Channel) -> R<PathBuf> {
+    let base = versions_dir();
+    fs::create_dir_all(&base)?;
+    let short = &ch.digest[..16];
+    let folder = base.join(short);
+    let game = folder.join("horizon-windows-x64");
     if !folder.join(".complete").exists() {
         let data = fetch(&format!("{CHANNEL}{ASSET}"))?;
-        if sha256(&data) != digest {
+        if sha256_hex(&data) != ch.digest {
             return Err("File tải về sai SHA-256".into());
         }
+        let staging = base.join(format!(".{short}.part"));
+        let _ = fs::remove_dir_all(&staging);
+        unzip(&data, &staging)?;
+        if !staging.join("horizon-windows-x64").join("horizon-client.exe").is_file() {
+            let _ = fs::remove_dir_all(&staging);
+            return Err("Bản tải về thiếu horizon-client.exe".into());
+        }
+        fs::write(staging.join(".complete"), "")?;
         let _ = fs::remove_dir_all(&folder);
-        unzip(&data, &folder)?;
-        fs::write(folder.join(".complete"), "")?;
+        fs::rename(&staging, &folder)?;
     }
-    Ok(folder.join("horizon-windows-x64"))
+    if !game.join("horizon-client.exe").is_file() {
+        return Err("Bản cài đặt thiếu horizon-client.exe".into());
+    }
+    let _ = fs::write(folder.join("version.txt"), &ch.name);
+    Ok(game)
+}
+
+/// Downloads the signed Nightly if needed and returns its game folder.
+pub fn install() -> R<PathBuf> {
+    let ch = channel()?;
+    install_channel(&ch)
 }
 
 /// Builds resources from the player's own Minecraft, once per version.
@@ -171,17 +232,6 @@ pub fn prepare(game: &Path, minecraft: &str) -> R<()> {
     Ok(())
 }
 
-pub fn ely_login(user: &str, password: &str) -> R<Value> {
-    let token = format!("horizon-next-{}", std::process::id());
-    let reply: Value = ureq::post("https://authserver.ely.by/auth/authenticate")
-        .send_json(json!({"username": user, "password": password, "clientToken": token}))?
-        .into_json()?;
-    Ok(
-        json!({"name": reply["selectedProfile"]["name"], "uuid": reply["selectedProfile"]["id"],
-              "access_token": reply["accessToken"], "user_type": "elyby"}),
-    )
-}
-
 /// Rewrites only the performance keys of options.txt.
 pub fn optimize(options: &str, level: u8) -> String {
     let (view, fps, fancy) = match level {
@@ -205,9 +255,18 @@ pub fn optimize(options: &str, level: u8) -> String {
     lines.join("\n") + "\n"
 }
 
-pub fn play(game: &Path, session: &Value, level: u8, memory_mb: u32) -> R<()> {
-    fs::create_dir_all(game_dir())?;
-    let options = game_dir().join("options.txt");
+#[allow(clippy::too_many_arguments)]
+pub fn play(
+    game: &Path,
+    profile: &Path,
+    home: Option<&Path>,
+    session: &Value,
+    level: u8,
+    memory_mb: u32,
+    server: Option<&str>,
+) -> R<()> {
+    fs::create_dir_all(profile)?;
+    let options = profile.join("options.txt");
     if level > 0 {
         fs::write(
             &options,
@@ -215,12 +274,14 @@ pub fn play(game: &Path, session: &Value, level: u8, memory_mb: u32) -> R<()> {
         )?;
     }
     let mut command = Command::new(game.join("horizon-client.exe"));
-    command
-        .arg("--game-dir")
-        .arg(game_dir())
-        .arg("--session-stdin")
-        .current_dir(game)
-        .stdin(Stdio::piped());
+    command.arg("--game-dir").arg(profile).arg("--session-stdin");
+    if let Some(home) = home {
+        command.arg("--home").arg(home);
+    }
+    if let Some(server) = server {
+        command.arg("--quickPlayMultiplayer").arg(server);
+    }
+    command.current_dir(game).stdin(Stdio::piped());
     // AI/agent control is opt-in in the game (`--control`): never pass it, and drop its socket variable.
     command.env_remove("HORIZON_CONTROL");
     if memory_mb > 0 {
@@ -230,22 +291,104 @@ pub fn play(game: &Path, session: &Value, level: u8, memory_mb: u32) -> R<()> {
     if level > 0 {
         std::os::windows::process::CommandExt::creation_flags(&mut command, 0x8000);
     } // above normal priority
-    command
-        .spawn()?
-        .stdin
-        .take()
-        .ok_or("Không mở được stdin")?
-        .write_all(session.to_string().as_bytes())?;
+    let mut child = command.spawn()?;
+    let mut stdin = child.stdin.take().ok_or("Không mở được stdin")?;
+    stdin.write_all(session.to_string().as_bytes())?;
+    drop(stdin);
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub name: String,
+    pub label: String,
+    pub game: PathBuf,
+    pub native: bool,
+}
+
+fn client_in(dir: &Path) -> Option<PathBuf> {
+    if dir.join("horizon-client.exe").is_file() {
+        return Some(dir.to_path_buf());
+    }
+    let nested = dir.join("horizon-windows-x64");
+    nested.join("horizon-client.exe").is_file().then_some(nested)
+}
+
+fn versions_in(base: &Path) -> Vec<Version> {
+    let mut found: Vec<Version> = fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let dir = e.path();
+            let name = e.file_name().into_string().ok()?;
+            if !dir.is_dir() || !plain_name(&name) {
+                return None;
+            }
+            let game = client_in(&dir)?;
+            let native = name.starts_with("native-");
+            let label = if native {
+                name.clone()
+            } else {
+                fs::read_to_string(dir.join("version.txt"))
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("Nightly · {}", &name[..name.len().min(8)]))
+            };
+            Some(Version {
+                name,
+                label,
+                game,
+                native,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| b.native.cmp(&a.native).then_with(|| a.label.cmp(&b.label)));
+    found
+}
+
+/// Installed versions: native mod builds and Nightly folders that have a game client.
+pub fn versions() -> Vec<Version> {
+    versions_in(&versions_dir())
+}
+
+/// The game folder of the selected version ("" means the signed Nightly channel).
+pub fn resolve_game(selected: &str) -> R<PathBuf> {
+    if selected.is_empty() {
+        return install();
+    }
+    if !plain_name(selected) {
+        return Err("Tên phiên bản không hợp lệ".into());
+    }
+    let dir = versions_dir().join(selected);
+    client_in(&dir).ok_or_else(|| format!("Không tìm thấy phiên bản {selected}").into())
+}
+
+pub fn remove_version(name: &str) -> R<()> {
+    if name.is_empty() || !plain_name(name) {
+        return Err("Tên phiên bản không hợp lệ".into());
+    }
+    let dir = versions_dir().join(name);
+    if !dir.is_dir() {
+        return Err(format!("Không có phiên bản {name}").into());
+    }
+    fs::remove_dir_all(dir)?;
     Ok(())
 }
 
 pub fn catalog() -> R<Vec<Value>> {
     let index = json_at("https://horizon-rust.github.io/horizon-mods/index.json")?;
+    if let Some(schema) = index["schema"].as_u64() {
+        if schema > 1 {
+            return Err("Danh mục mod dùng định dạng mới hơn; hãy cập nhật launcher".into());
+        }
+    }
     Ok(index["projects"]
         .as_array()
         .ok_or("Chỉ mục mod lỗi")?
         .iter()
-        .filter(|p| folder_for(&p["kind"]).is_some())
+        .filter(|p| p["kind"].as_str() == Some("modpack") || folder_for(&p["kind"]).is_some())
         .cloned()
         .collect())
 }
@@ -265,7 +408,7 @@ fn plain_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-fn latest_version(project: &Value) -> R<&Value> {
+pub fn latest_version(project: &Value) -> R<&Value> {
     project["versions"]
         .as_array()
         .and_then(|v| v.iter().max_by_key(|v| v["published"].as_str()))
@@ -286,6 +429,28 @@ fn install_name(project: &Value, file_name: &str) -> R<String> {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Record {
+    file: String,
+    version: String,
+    sha256: String,
+}
+
+fn record_of(v: &Value) -> Record {
+    match v {
+        // Older addons.json stored just the installed file name.
+        Value::String(name) => Record {
+            file: name.clone(),
+            ..Default::default()
+        },
+        _ => Record {
+            file: v["file"].as_str().unwrap_or_default().to_owned(),
+            version: v["version"].as_str().unwrap_or_default().to_owned(),
+            sha256: v["sha256"].as_str().unwrap_or_default().to_owned(),
+        },
+    }
+}
+
 fn load_addons(base: &Path) -> Map<String, Value> {
     fs::read_to_string(base.join(ADDONS))
         .ok()
@@ -299,12 +464,28 @@ fn save_addons(base: &Path, addons: &Map<String, Value>) -> R<()> {
     fs::rename(&tmp, base.join(ADDONS))?;
     Ok(())
 }
-fn set_mod_enabled_in(base: &Path, id: &str, on: bool) -> R<()> {
-    let dir = base.join("game");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(MODS_LIST);
-    let text = fs::read_to_string(&path).unwrap_or_default();
-    let key = format!("mod.{id}");
+fn mods_list_key(id: &str) -> String {
+    format!("mod.{id}")
+}
+
+fn read_mods_list(home: &Path) -> String {
+    fs::read_to_string(home.join(MODS_LIST)).unwrap_or_default()
+}
+
+fn is_mod_enabled_in_home(home: &Path, id: &str) -> bool {
+    let key = mods_list_key(id);
+    read_mods_list(home)
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .any(|(k, v)| k.trim() == key && v.trim() == "true")
+}
+
+/// Turns mod `id` on or off in `horizon-mods.txt` inside `home`, keeping every other line.
+pub fn set_mod_enabled_in_home(home: &Path, id: &str, on: bool) -> R<()> {
+    fs::create_dir_all(home)?;
+    let path = home.join(MODS_LIST);
+    let text = read_mods_list(home);
+    let key = mods_list_key(id);
     let mut lines: Vec<String> = text
         .lines()
         .filter(|l| l.split_once(':').is_none_or(|(k, _)| k.trim() != key))
@@ -321,16 +502,37 @@ fn set_mod_enabled_in(base: &Path, id: &str, on: bool) -> R<()> {
     Ok(())
 }
 
-fn record_install(base: &Path, kind: &str, id: &str, name: &str) -> R<()> {
+fn set_mod_enabled_in(base: &Path, id: &str, on: bool) -> R<()> {
+    set_mod_enabled_in_home(&base.join("game"), id, on)
+}
+
+pub fn set_mod_enabled(id: &str, on: bool) -> R<()> {
+    if !plain_id(id) {
+        return Err("Mã mod không hợp lệ".into());
+    }
+    set_mod_enabled_in(&root(), id, on)
+}
+
+fn record_install(
+    base: &Path,
+    kind: &str,
+    id: &str,
+    name: &str,
+    version: &str,
+    sha256: &str,
+) -> R<()> {
     let folder = folder_name(kind).ok_or("Loại không hỗ trợ")?;
     let mut addons = load_addons(base);
     let key = format!("{kind}:{id}");
-    if let Some(old) = addons.get(&key).and_then(Value::as_str) {
-        if old != name && plain_name(old) {
-            let _ = fs::remove_file(base.join("game").join(folder).join(old));
+    if let Some(old) = addons.get(&key).map(record_of) {
+        if !old.file.is_empty() && old.file != name && plain_name(&old.file) {
+            let _ = fs::remove_file(base.join("game").join(folder).join(old.file));
         }
     }
-    addons.insert(key, Value::String(name.into()));
+    addons.insert(
+        key,
+        json!({"file": name, "version": version, "sha256": sha256}),
+    );
     save_addons(base, &addons)?;
     if kind == "mod" {
         set_mod_enabled_in(base, id, true)?;
@@ -348,8 +550,9 @@ pub fn add_content(project: &Value) -> R<String> {
     let version = latest_version(project)?;
     let file = &version["file"];
     let name = install_name(project, text(&file["name"])?)?;
+    let expected = text(&file["sha256"])?;
     let data = fetch(text(&file["url"])?)?;
-    if sha256(&data) != text(&file["sha256"])? {
+    if sha256_hex(&data) != expected {
         return Err("Add-on sai SHA-256".into());
     }
     let dir = game_dir().join(folder);
@@ -357,18 +560,30 @@ pub fn add_content(project: &Value) -> R<String> {
     let tmp = dir.join(format!(".{name}.part"));
     fs::write(&tmp, &data)?;
     fs::rename(&tmp, dir.join(&name))?;
-    record_install(&root(), kind, id, &name)?;
+    record_install(
+        &root(),
+        kind,
+        id,
+        &name,
+        version["version"].as_str().unwrap_or_default(),
+        expected,
+    )?;
     Ok(name)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Addon {
     pub kind: &'static str,
     pub folder: &'static str,
+    pub id: String,
     pub name: String,
+    pub version: String,
+    pub enabled: bool,
 }
 
 fn installed_in(base: &Path) -> Vec<Addon> {
+    let addons = load_addons(base);
+    let records: Vec<(&str, Record)> = addons.iter().map(|(k, v)| (k.as_str(), record_of(v))).collect();
     let mut found = Vec::new();
     for (kind, folder) in KINDS {
         let Ok(entries) = fs::read_dir(base.join("game").join(folder)) else {
@@ -379,17 +594,36 @@ fn installed_in(base: &Path) -> Vec<Addon> {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if path.is_file() && plain_name(name) {
-                found.push(Addon {
-                    kind,
-                    folder,
-                    name: name.to_owned(),
-                });
+            if !path.is_file() || !plain_name(name) {
+                continue;
             }
+            let hit = records.iter().find(|(key, r)| {
+                key.split_once(':')
+                    .is_some_and(|(k, id)| k == kind && !id.is_empty())
+                    && r.file == name
+            });
+            let id = hit
+                .map(|(key, _)| key_id(key).to_owned())
+                .filter(|id| plain_id(id))
+                .unwrap_or_else(|| name.strip_suffix(".hmod").unwrap_or(name).to_owned());
+            let version = hit.map(|(_, r)| r.version.clone()).unwrap_or_default();
+            let enabled = kind != "mod" || is_mod_enabled_in_home(&base.join("game"), &id);
+            found.push(Addon {
+                kind,
+                folder,
+                id,
+                name: name.to_owned(),
+                version,
+                enabled,
+            });
         }
     }
     found.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| a.name.cmp(&b.name)));
     found
+}
+
+fn key_id(key: &str) -> &str {
+    key.split_once(':').map(|(_, id)| id).unwrap_or_default()
 }
 
 pub fn installed() -> R<Vec<Addon>> {
@@ -416,7 +650,7 @@ fn remove_content_in(base: &Path, folder: &str, name: &str) -> R<()> {
     let mut addons = load_addons(base);
     let before = addons.len();
     addons.retain(|key, file| {
-        !(key.split(':').next() == Some(kind) && file.as_str() == Some(name))
+        !(key.split_once(':').is_some_and(|(k, _)| k == kind) && record_of(file).file == name)
     });
     if addons.len() != before {
         save_addons(base, &addons)?;
@@ -544,19 +778,23 @@ mod tests {
         fs::create_dir_all(&mods).unwrap();
         fs::create_dir_all(&packs).unwrap();
         fs::write(mods.join("m.hmod"), b"old").unwrap();
-        record_install(&base, "mod", "m", "m.hmod").unwrap();
+        record_install(&base, "mod", "m", "m.hmod", "1.0", "aa").unwrap();
         let list = fs::read_to_string(base.join("game").join("horizon-mods.txt")).unwrap();
         assert!(list.contains("mod.m:true"));
 
         fs::write(packs.join("pack-1.zip"), b"old").unwrap();
-        record_install(&base, "resourcepack", "pack", "pack-1.zip").unwrap();
+        record_install(&base, "resourcepack", "pack", "pack-1.zip", "1.0", "aa").unwrap();
         fs::write(packs.join("pack-2.zip"), b"new").unwrap();
-        record_install(&base, "resourcepack", "pack", "pack-2.zip").unwrap();
+        record_install(&base, "resourcepack", "pack", "pack-2.zip", "2.0", "bb").unwrap();
         assert!(!packs.join("pack-1.zip").exists());
         assert!(packs.join("pack-2.zip").exists());
-        let names: Vec<String> = installed_in(&base).into_iter().map(|a| a.name).collect();
-        assert!(names.contains(&"pack-2.zip".to_owned()));
-        assert!(names.contains(&"m.hmod".to_owned()));
+        let list = installed_in(&base);
+        let pack = list.iter().find(|a| a.name == "pack-2.zip").unwrap();
+        assert_eq!(pack.id, "pack");
+        assert_eq!(pack.version, "2.0");
+        let m = list.iter().find(|a| a.name == "m.hmod").unwrap();
+        assert!(m.enabled && m.version == "1.0");
+        assert_eq!(list.len(), 2);
 
         remove_content_in(&base, "resourcepacks", "pack-2.zip").unwrap();
         assert!(!packs.join("pack-2.zip").exists());
@@ -564,6 +802,23 @@ mod tests {
         remove_content_in(&base, "horizon-mods", "m.hmod").unwrap();
         let list = fs::read_to_string(base.join("game").join("horizon-mods.txt")).unwrap();
         assert!(!list.contains("mod.m"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_addons_and_manual_mods_are_understood() {
+        let base = temp("legacy");
+        let dir = base.join("game").join("horizon-mods");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old.hmod"), b"x").unwrap();
+        fs::write(dir.join("manual.hmod"), b"y").unwrap();
+        fs::write(base.join(ADDONS), r#"{"mod:old": "old.hmod"}"#).unwrap();
+        let list = installed_in(&base);
+        let old = list.iter().find(|a| a.name == "old.hmod").unwrap();
+        assert_eq!((old.id.as_str(), old.version.as_str()), ("old", ""));
+        assert!(!old.enabled);
+        let manual = list.iter().find(|a| a.name == "manual.hmod").unwrap();
+        assert_eq!(manual.id, "manual");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -580,6 +835,26 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "other:1\nmod.m:true\n"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn versions_are_found_in_both_layouts() {
+        let base = temp("versions");
+        let nightly = base.join("0123456789abcdef");
+        fs::create_dir_all(nightly.join("horizon-windows-x64")).unwrap();
+        fs::write(nightly.join("horizon-windows-x64").join("horizon-client.exe"), b"x").unwrap();
+        fs::write(nightly.join("version.txt"), "Nightly · test").unwrap();
+        let native = base.join("native-abc1234-deadbeefcafe");
+        fs::create_dir_all(&native).unwrap();
+        fs::write(native.join("horizon-client.exe"), b"x").unwrap();
+        fs::create_dir_all(base.join("junk")).unwrap();
+        let found = versions_in(&base);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, "native-abc1234-deadbeefcafe");
+        assert!(found[0].native);
+        assert_eq!(found[1].label, "Nightly · test");
+        assert_eq!(found[1].game, nightly.join("horizon-windows-x64"));
         let _ = fs::remove_dir_all(&base);
     }
 
