@@ -114,6 +114,7 @@ impl Config {
                 .get("account")
                 .and_then(|a| (!a.is_null()).then(|| Account::from_json(a)))
                 .flatten(),
+            servers: Vec::new(),
             selected_version: text(v, "selected_version"),
             selected_pack: text(v, "selected_pack"),
             launcher_cli: text(v, "launcher_cli"),

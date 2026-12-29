@@ -127,7 +127,8 @@ impl App {
                 s.status = line.clone();
                 s.log.push(line);
                 if s.log.len() > 200 {
-                    s.log.drain(..s.log.len() - 200);
+                    let excess = s.log.len() - 200;
+                    s.log.drain(..excess);
                 }
             }
             ctx.request_repaint();

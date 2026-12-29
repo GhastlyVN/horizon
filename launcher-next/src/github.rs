@@ -238,12 +238,14 @@ fn download_artifact(token: &str, url: &str) -> R<Vec<u8>> {
             .call()?;
         read_limited(response)
     };
-    let response = ureq::get(url)
+    let response = ureq::AgentBuilder::new()
+        .redirects(0)
+        .build()
+        .get(url)
         .set("Authorization", &format!("Bearer {token}"))
         .set("Accept", "application/vnd.github+json")
         .set("User-Agent", "horizon-next")
         .timeout(Duration::from_secs(120))
-        .redirects(0)
         .call();
     match response {
         Ok(r) if (300..400).contains(&r.status()) => follow(r),
