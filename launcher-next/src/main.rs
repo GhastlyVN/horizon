@@ -15,6 +15,7 @@ struct App {
     memory: u32,
     status: Arc<Mutex<String>>,
     catalog: Arc<Mutex<Vec<serde_json::Value>>>,
+    installed: Arc<Mutex<Vec<core::Addon>>>,
     busy: Arc<Mutex<bool>>,
 }
 
@@ -113,24 +114,45 @@ impl eframe::App for App {
                     ui.heading("Mod, shader, resource pack");
                     if ui.button("Tải danh sách").clicked() {
                         let target = self.catalog.clone();
+                        let installed = self.installed.clone();
                         self.run(ctx, move |_| {
                             let found = core::catalog()?;
                             let n = found.len();
                             *target.lock().unwrap() = found;
+                            *installed.lock().unwrap() = core::installed()?;
                             Ok(format!("{n} mục"))
                         });
                     }
                     for project in self.catalog.lock().unwrap().clone() {
                         let label = format!(
-                            "Cài [{}] {}",
+                            "Cài/Cập nhật [{}] {}",
                             project["kind"].as_str().unwrap_or("?"),
                             project["name"].as_str().unwrap_or("?")
                         );
                         if ui.button(label).clicked() {
+                            let installed = self.installed.clone();
                             self.run(ctx, move |_| {
-                                Ok(format!("Đã cài {}", core::add_content(&project)?))
+                                let name = core::add_content(&project)?;
+                                *installed.lock().unwrap() = core::installed()?;
+                                Ok(format!("Đã cài {name}"))
                             });
                         }
+                    }
+                    ui.separator();
+                    ui.heading("Đã cài");
+                    for addon in self.installed.lock().unwrap().clone() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("[{}] {}", addon.kind, addon.name));
+                            if ui.small_button("Gỡ").clicked() {
+                                let installed = self.installed.clone();
+                                let (folder, name) = (addon.folder, addon.name.clone());
+                                self.run(ctx, move |_| {
+                                    core::remove_content(folder, &name)?;
+                                    *installed.lock().unwrap() = core::installed()?;
+                                    Ok(format!("Đã gỡ {name}"))
+                                });
+                            }
+                        });
                     }
                 });
             })

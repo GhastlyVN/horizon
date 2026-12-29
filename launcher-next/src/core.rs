@@ -1,6 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -15,6 +15,13 @@ const ASSET: &str = "horizon-windows-x64.zip";
 const KEYS: [&str; 2] = [
     "MU4oiIQcCxkZvbwSjjXs7SySCuM6ywRQ3nGaJYZG0gw=",
     "9Cc/GAOZsMlocIwykn4s/JxLAuzLkRU84pArMGuSbk4=",
+];
+const ADDONS: &str = "addons.json";
+const MODS_LIST: &str = "horizon-mods.txt";
+const KINDS: [(&str, &str); 3] = [
+    ("mod", "horizon-mods"),
+    ("resourcepack", "resourcepacks"),
+    ("shader", "shaderpacks"),
 ];
 
 pub fn root() -> PathBuf {
@@ -53,18 +60,30 @@ fn sha256(data: &[u8]) -> String {
         .collect()
 }
 
-/// The zip's SHA-256, only if a trusted key signed this checksum list.
-pub fn signed_digest(sums: &[u8], signature: &str) -> R<String> {
-    let signature = Signature::from_slice(&B64.decode(signature.trim())?)?;
-    let message = [b"horizon release elyby-nightly\n", sums].concat();
-    let trusted = KEYS.iter().any(|k| {
-        let Ok(Ok(bytes)) = B64.decode(k).map(<[u8; 32]>::try_from) else {
+/// Whether any non-empty signature line was made by one of `keys`.
+fn trusted_signature(message: &[u8], signature: &str, keys: &[&str]) -> bool {
+    let trusted: Vec<VerifyingKey> = keys
+        .iter()
+        .filter_map(|k| {
+            let bytes: [u8; 32] = B64.decode(k).ok()?.try_into().ok()?;
+            VerifyingKey::from_bytes(&bytes).ok()
+        })
+        .collect();
+    signature.lines().any(|line| {
+        let Ok(bytes) = B64.decode(line.trim()) else {
             return false;
         };
-        VerifyingKey::from_bytes(&bytes)
-            .is_ok_and(|key| key.verify_strict(&message, &signature).is_ok())
-    });
-    if !trusted {
+        let Ok(sig) = Signature::from_slice(&bytes) else {
+            return false;
+        };
+        trusted.iter().any(|key| key.verify_strict(message, &sig).is_ok())
+    })
+}
+
+/// The zip's SHA-256, only if a trusted key signed this checksum list.
+pub fn signed_digest(sums: &[u8], signature: &str) -> R<String> {
+    let message = [b"horizon release elyby-nightly\n", sums].concat();
+    if !trusted_signature(&message, signature, &KEYS) {
         return Err("Chữ ký bản Nightly không hợp lệ".into());
     }
     std::str::from_utf8(sums)?
@@ -230,36 +249,185 @@ pub fn catalog() -> R<Vec<Value>> {
         .cloned()
         .collect())
 }
+fn folder_name(kind: &str) -> Option<&'static str> {
+    KINDS.iter().find(|(k, _)| *k == kind).map(|(_, f)| *f)
+}
 fn folder_for(kind: &Value) -> Option<&'static str> {
-    match kind.as_str()? {
-        "mod" => Some("horizon-mods"),
-        "resourcepack" => Some("resourcepacks"),
-        "shader" => Some("shaderpacks"),
-        _ => None,
-    }
+    folder_name(kind.as_str()?)
 }
 fn plain_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':'])
 }
+fn plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
 
-pub fn add_content(project: &Value) -> R<String> {
-    let version = project["versions"]
+fn latest_version(project: &Value) -> R<&Value> {
+    project["versions"]
         .as_array()
         .and_then(|v| v.iter().max_by_key(|v| v["published"].as_str()))
-        .ok_or("Chưa có bản phát hành")?;
-    let file = &version["file"];
-    let name = text(&file["name"])?;
-    if !plain_name(name) {
-        return Err("Tên file không an toàn".into());
+        .ok_or("Chưa có bản phát hành".into())
+}
+
+fn install_name(project: &Value, file_name: &str) -> R<String> {
+    if project["kind"] == "mod" {
+        let id = text(&project["id"])?;
+        if !plain_id(id) {
+            return Err("Mã mod không an toàn".into());
+        }
+        Ok(format!("{id}.hmod"))
+    } else if plain_name(file_name) {
+        Ok(file_name.into())
+    } else {
+        Err("Tên file không an toàn".into())
     }
+}
+
+fn load_addons(base: &Path) -> Map<String, Value> {
+    fs::read_to_string(base.join(ADDONS))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+fn save_addons(base: &Path, addons: &Map<String, Value>) -> R<()> {
+    fs::create_dir_all(base)?;
+    let tmp = base.join(format!(".{ADDONS}.tmp"));
+    fs::write(&tmp, serde_json::to_vec_pretty(addons)?)?;
+    fs::rename(&tmp, base.join(ADDONS))?;
+    Ok(())
+}
+fn set_mod_enabled_in(base: &Path, id: &str, on: bool) -> R<()> {
+    let dir = base.join("game");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(MODS_LIST);
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let key = format!("mod.{id}");
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|l| l.split_once(':').is_none_or(|(k, _)| k.trim() != key))
+        .map(str::to_owned)
+        .collect();
+    if on {
+        lines.push(format!("{key}:true"));
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    fs::write(&path, out)?;
+    Ok(())
+}
+
+fn record_install(base: &Path, kind: &str, id: &str, name: &str) -> R<()> {
+    let folder = folder_name(kind).ok_or("Loại không hỗ trợ")?;
+    let mut addons = load_addons(base);
+    let key = format!("{kind}:{id}");
+    if let Some(old) = addons.get(&key).and_then(Value::as_str) {
+        if old != name && plain_name(old) {
+            let _ = fs::remove_file(base.join("game").join(folder).join(old));
+        }
+    }
+    addons.insert(key, Value::String(name.into()));
+    save_addons(base, &addons)?;
+    if kind == "mod" {
+        set_mod_enabled_in(base, id, true)?;
+    }
+    Ok(())
+}
+
+pub fn add_content(project: &Value) -> R<String> {
+    let kind = text(&project["kind"])?;
+    let folder = folder_name(kind).ok_or("Loại không hỗ trợ")?;
+    let id = text(&project["id"])?;
+    if !plain_id(id) {
+        return Err("Mã add-on không an toàn".into());
+    }
+    let version = latest_version(project)?;
+    let file = &version["file"];
+    let name = install_name(project, text(&file["name"])?)?;
     let data = fetch(text(&file["url"])?)?;
     if sha256(&data) != text(&file["sha256"])? {
         return Err("Add-on sai SHA-256".into());
     }
-    let folder = game_dir().join(folder_for(&project["kind"]).ok_or("Loại không hỗ trợ")?);
-    fs::create_dir_all(&folder)?;
-    fs::write(folder.join(name), data)?;
-    Ok(name.into())
+    let dir = game_dir().join(folder);
+    fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!(".{name}.part"));
+    fs::write(&tmp, &data)?;
+    fs::rename(&tmp, dir.join(&name))?;
+    record_install(&root(), kind, id, &name)?;
+    Ok(name)
+}
+
+#[derive(Clone)]
+pub struct Addon {
+    pub kind: &'static str,
+    pub folder: &'static str,
+    pub name: String,
+}
+
+fn installed_in(base: &Path) -> Vec<Addon> {
+    let mut found = Vec::new();
+    for (kind, folder) in KINDS {
+        let Ok(entries) = fs::read_dir(base.join("game").join(folder)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if path.is_file() && plain_name(name) {
+                found.push(Addon {
+                    kind,
+                    folder,
+                    name: name.to_owned(),
+                });
+            }
+        }
+    }
+    found.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| a.name.cmp(&b.name)));
+    found
+}
+
+pub fn installed() -> R<Vec<Addon>> {
+    Ok(installed_in(&root()))
+}
+
+pub fn remove_content(folder: &str, name: &str) -> R<()> {
+    remove_content_in(&root(), folder, name)
+}
+
+fn remove_content_in(base: &Path, folder: &str, name: &str) -> R<()> {
+    let (kind, folder) = *KINDS
+        .iter()
+        .find(|(_, f)| *f == folder)
+        .ok_or("Loại không hỗ trợ")?;
+    if !plain_name(name) {
+        return Err("Tên file không an toàn".into());
+    }
+    match fs::remove_file(base.join("game").join(folder).join(name)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut addons = load_addons(base);
+    let before = addons.len();
+    addons.retain(|key, file| {
+        !(key.split(':').next() == Some(kind) && file.as_str() == Some(name))
+    });
+    if addons.len() != before {
+        save_addons(base, &addons)?;
+    }
+    if kind == "mod" {
+        let id = name.strip_suffix(".hmod").unwrap_or(name);
+        if plain_id(id) {
+            set_mod_enabled_in(base, id, false)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn hmods(folder: &str) -> R<Vec<PathBuf>> {
@@ -325,6 +493,96 @@ mod tests {
             plain_name("a-1.hmod") && !plain_name("../a") && !plain_name("c:x") && !plain_name("")
         );
     }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("horizon-next-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn accepts_any_valid_signature_line() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let other = SigningKey::from_bytes(&[9u8; 32]);
+        let message = b"horizon release elyby-nightly\nabc  horizon-windows-x64.zip\n";
+        let good = B64.encode(signer.sign(message).to_bytes());
+        let bad = B64.encode(other.sign(message).to_bytes());
+        let key = B64.encode(signer.verifying_key().to_bytes());
+        assert!(trusted_signature(message, &good, &[&key]));
+        assert!(trusted_signature(
+            message,
+            &format!("{bad}\n{good}\n"),
+            &[&key]
+        ));
+        assert!(!trusted_signature(message, &bad, &[&key]));
+        assert!(!trusted_signature(b"other", &good, &[&key]));
+    }
+
+    #[test]
+    fn install_names_are_safe_and_stable() {
+        let project = |kind: &str, id: &str| json!({"kind": kind, "id": id});
+        assert_eq!(
+            install_name(&project("mod", "cool_mod"), "cool_mod-1.0.hmod").unwrap(),
+            "cool_mod.hmod"
+        );
+        assert_eq!(
+            install_name(&project("resourcepack", "p"), "p-1.0.zip").unwrap(),
+            "p-1.0.zip"
+        );
+        assert!(install_name(&project("resourcepack", "p"), "../evil.zip").is_err());
+        assert!(install_name(&project("mod", "../evil"), "x.hmod").is_err());
+    }
+
+    #[test]
+    fn updating_removes_the_old_file_and_lists_and_removes_addons() {
+        let base = temp("update");
+        let mods = base.join("game").join("horizon-mods");
+        let packs = base.join("game").join("resourcepacks");
+        fs::create_dir_all(&mods).unwrap();
+        fs::create_dir_all(&packs).unwrap();
+        fs::write(mods.join("m.hmod"), b"old").unwrap();
+        record_install(&base, "mod", "m", "m.hmod").unwrap();
+        let list = fs::read_to_string(base.join("game").join("horizon-mods.txt")).unwrap();
+        assert!(list.contains("mod.m:true"));
+
+        fs::write(packs.join("pack-1.zip"), b"old").unwrap();
+        record_install(&base, "resourcepack", "pack", "pack-1.zip").unwrap();
+        fs::write(packs.join("pack-2.zip"), b"new").unwrap();
+        record_install(&base, "resourcepack", "pack", "pack-2.zip").unwrap();
+        assert!(!packs.join("pack-1.zip").exists());
+        assert!(packs.join("pack-2.zip").exists());
+        let names: Vec<String> = installed_in(&base).into_iter().map(|a| a.name).collect();
+        assert!(names.contains(&"pack-2.zip".to_owned()));
+        assert!(names.contains(&"m.hmod".to_owned()));
+
+        remove_content_in(&base, "resourcepacks", "pack-2.zip").unwrap();
+        assert!(!packs.join("pack-2.zip").exists());
+        assert!(!load_addons(&base).contains_key("resourcepack:pack"));
+        remove_content_in(&base, "horizon-mods", "m.hmod").unwrap();
+        let list = fs::read_to_string(base.join("game").join("horizon-mods.txt")).unwrap();
+        assert!(!list.contains("mod.m"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mods_can_be_turned_off_and_other_lines_kept() {
+        let base = temp("modslist");
+        let path = base.join("game").join("horizon-mods.txt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "other:1\nmod.m:true\n").unwrap();
+        set_mod_enabled_in(&base, "m", false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "other:1\n");
+        set_mod_enabled_in(&base, "m", true).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "other:1\nmod.m:true\n"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     #[ignore = "downloads the real Nightly"]
     fn verifies_the_real_channel() {

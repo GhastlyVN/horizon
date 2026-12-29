@@ -96,6 +96,10 @@ pub fn build(token: &str, mods: &str) -> R<String> {
         )?;
         thread::sleep(Duration::from_secs(3));
     }
+    let branch = api(token, "GET", &format!("/repos/{repo}"), None)?["default_branch"]
+        .as_str()
+        .unwrap_or("main")
+        .to_owned();
     put(
         token,
         &repo,
@@ -135,7 +139,7 @@ pub fn build(token: &str, mods: &str) -> R<String> {
         token,
         "POST",
         &format!("/repos/{repo}/actions/workflows/build-mods.yml/dispatches"),
-        Some(json!({"ref": "main"})),
+        Some(json!({"ref": branch})),
     )?;
     Ok(format!("https://github.com/{repo}/actions"))
 }
