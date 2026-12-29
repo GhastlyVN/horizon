@@ -402,6 +402,7 @@ fn install_into(
     projects: &[Value],
     file_name: &str,
     say: &dyn Fn(String),
+    fetch: &dyn Fn(&str) -> R<Vec<u8>>,
 ) -> R<String> {
     let manifest = &bundle.manifest;
     let work = dir.join(&manifest.id);
@@ -425,7 +426,7 @@ fn install_into(
             })
             .ok_or_else(|| format!("Modpack cần {} {}, không có trong danh mục", m.id, m.version))?;
         let url = mv["file"]["url"].as_str().ok_or("Mod thiếu liên kết tải")?;
-        let bytes = core::fetch(url)?;
+        let bytes = fetch(url)?;
         if core::sha256_hex(&bytes) != m.sha256 {
             return Err(format!("Mod {} sai SHA-256", m.id).into());
         }
@@ -491,7 +492,7 @@ fn install_with(
         return Err("Mã modpack trong file không khớp danh mục".into());
     }
     let fresh = !dir.join(id).join(RECORD).exists();
-    let result = install_into(dir, &data, &bundle, version, projects, file_name, say);
+    let result = install_into(dir, &data, &bundle, version, projects, file_name, say, fetch);
     if result.is_err() && fresh {
         let _ = fs::remove_dir_all(dir.join(id));
     }
