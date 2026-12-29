@@ -123,7 +123,8 @@ impl eframe::App for App {
                             Ok(format!("{n} mục"))
                         });
                     }
-                    for project in self.catalog.lock().unwrap().clone() {
+                    let projects = self.catalog.lock().unwrap().clone();
+                    for project in projects {
                         let label = format!(
                             "Cài/Cập nhật [{}] {}",
                             project["kind"].as_str().unwrap_or("?"),
@@ -140,7 +141,8 @@ impl eframe::App for App {
                     }
                     ui.separator();
                     ui.heading("Đã cài");
-                    for addon in self.installed.lock().unwrap().clone() {
+                    let addons = self.installed.lock().unwrap().clone();
+                    for addon in addons {
                         ui.horizontal(|ui| {
                             ui.label(format!("[{}] {}", addon.kind, addon.name));
                             if ui.small_button("Gỡ").clicked() {
