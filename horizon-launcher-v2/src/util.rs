@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(unique_instance_id("Khác", &taken), "khac");
         assert_eq!(unique_instance_id("中文", &taken), "instance");
         assert_eq!(
-            unique_instance_id("Khác", &["instance".into()]),
+            unique_instance_id("中文", &["instance".into()]),
             "instance-2"
         );
     }
