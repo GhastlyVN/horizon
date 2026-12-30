@@ -34,7 +34,7 @@ fn nav_button(ui: &mut egui::Ui, pal: &Palette, label: &str, active: bool) -> bo
     };
     let text = if active {
         RichText::new(label)
-            .font(FontFamily::Name(family.into()))
+            .family(FontFamily::Name(family.into()))
             .color(color)
     } else {
         RichText::new(label).color(color)
@@ -68,7 +68,7 @@ fn empty_state(ui: &mut egui::Ui, pal: &Palette, title: &str, detail: &str) {
             ui.add_space(14.0);
             ui.label(
                 RichText::new(title)
-                    .font(FontFamily::Name("SemiBold".into()))
+                    .family(FontFamily::Name("SemiBold".into()))
                     .size(16.0),
             );
             ui.label(RichText::new(detail).size(13.0).color(pal.muted));
@@ -107,7 +107,7 @@ impl App {
                 ui.add_space(1.0);
                 ui.label(
                     RichText::new("HORIZON")
-                        .font(FontFamily::Name("Bold".into()))
+                        .family(FontFamily::Name("Bold".into()))
                         .size(17.0),
                 );
                 ui.label(RichText::new("LAUNCHER · V2").size(10.0).color(pal.muted));
@@ -271,7 +271,7 @@ impl App {
                     ui.label(
                         RichText::new("INSTANCE ĐANG CHỌN")
                             .size(11.0)
-                            .font(FontFamily::Name("SemiBold".into()))
+                            .family(FontFamily::Name("SemiBold".into()))
                             .color(pal.muted),
                     );
                     ui.add_space(2.0);
@@ -362,7 +362,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("INSTANCE ({})", self.instances.len()))
-                    .font(FontFamily::Name("SemiBold".into()))
+                    .family(FontFamily::Name("SemiBold".into()))
                     .size(11.5)
                     .color(pal.muted),
             );
@@ -412,7 +412,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(&inst.name)
-                                        .font(FontFamily::Name("SemiBold".into()))
+                                        .family(FontFamily::Name("SemiBold".into()))
                                         .size(15.0),
                                 );
                                 if is_active {
@@ -491,7 +491,7 @@ impl App {
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new(&account.name)
-                                    .font(FontFamily::Name("Bold".into()))
+                                    .family(FontFamily::Name("Bold".into()))
                                     .size(17.0),
                             );
                             ui.label(
@@ -743,7 +743,7 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(util::short(&project.name, 48))
-                                        .font(FontFamily::Name("SemiBold".into()))
+                                        .family(FontFamily::Name("SemiBold".into()))
                                         .size(15.0),
                                 );
                                 theme::pill(ui, pal, content_kind.label(), pal.accent);
@@ -863,7 +863,7 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(util::short(&entry.title, 46))
-                                        .font(FontFamily::Name("SemiBold".into()))
+                                        .family(FontFamily::Name("SemiBold".into()))
                                         .size(14.5),
                                 );
                                 theme::pill(ui, pal, entry.kind.label(), pal.accent);
@@ -1036,7 +1036,7 @@ impl App {
                                                 };
                                                 ui.label(
                                                     RichText::new(util::short(&title, 46))
-                                                        .font(FontFamily::Name("SemiBold".into()))
+                                                        .family(FontFamily::Name("SemiBold".into()))
                                                         .size(14.0),
                                                 );
                                                 if release.tag == crate::versions::ROLLING_TAG {
@@ -1127,7 +1127,7 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(&meta.label)
-                                    .font(FontFamily::Name("SemiBold".into()))
+                                    .family(FontFamily::Name("SemiBold".into()))
                                     .size(15.0),
                             );
                             if pinned {
@@ -1241,7 +1241,7 @@ impl App {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             RichText::new(&server.name)
-                                                .font(FontFamily::Name("SemiBold".into()))
+                                                .family(FontFamily::Name("SemiBold".into()))
                                                 .size(15.0),
                                         );
                                         if server.favorite {
@@ -1399,7 +1399,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new(util::short(&world.name, 60))
-                                .font(FontFamily::Name("SemiBold".into()))
+                                .family(FontFamily::Name("SemiBold".into()))
                                 .size(15.0),
                         );
                         ui.label(
@@ -1802,7 +1802,7 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new(format!("{} v{} · giấy phép MIT", models::APP_NAME, models::APP_VERSION))
-                            .font(FontFamily::Name("SemiBold".into())),
+                            .family(FontFamily::Name("SemiBold".into())),
                     );
                     ui.label(
                         RichText::new("Launcher viết mới bằng Rust + egui, tham khảo các bản Ely.by của GhastlyVN và Horizon upstream.")

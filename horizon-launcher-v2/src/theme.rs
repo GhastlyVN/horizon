@@ -90,11 +90,11 @@ pub fn palette(settings: &Settings) -> Palette {
 }
 
 pub fn bold(text: impl Into<String>) -> RichText {
-    RichText::new(text).font(FontFamily::Name("Bold".into()))
+    RichText::new(text).family(FontFamily::Name("Bold".into()))
 }
 
 pub fn semibold(text: impl Into<String>) -> RichText {
-    RichText::new(text).font(FontFamily::Name("SemiBold".into()))
+    RichText::new(text).family(FontFamily::Name("SemiBold".into()))
 }
 
 /// Loads the bundled Be Vietnam Pro faces (SIL OFL) so Vietnamese text renders cleanly everywhere.
@@ -241,7 +241,7 @@ pub fn soft_card(p: &Palette) -> egui::Frame {
 pub fn accent_button(p: &Palette, text: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(
         RichText::new(text.into())
-            .font(FontFamily::Name("Bold".into()))
+            .family(FontFamily::Name("Bold".into()))
             .color(p.on_accent),
     )
     .fill(p.accent)
@@ -275,7 +275,7 @@ pub fn page_header(ui: &mut egui::Ui, p: &Palette, title: &str, subtitle: &str) 
     ui.add_space(2.0);
     ui.label(
         RichText::new(title)
-            .font(FontFamily::Name("Bold".into()))
+            .family(FontFamily::Name("Bold".into()))
             .size(26.0),
     );
     if !subtitle.is_empty() {
@@ -288,7 +288,7 @@ pub fn section_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.add_space(6.0);
     ui.label(
         RichText::new(text.to_uppercase())
-            .font(FontFamily::Name("SemiBold".into()))
+            .family(FontFamily::Name("SemiBold".into()))
             .size(11.5)
             .color(p.muted),
     );

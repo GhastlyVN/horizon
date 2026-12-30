@@ -181,6 +181,41 @@ pub fn split_args(line: &str) -> Vec<String> {
     args
 }
 
+/// Accepts `host` or `host:port` for Quick Play multiplayer.
+pub fn valid_server_address(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 260 {
+        return false;
+    }
+    let (host, port) = match text.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (text, None),
+    };
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(port) => {
+            !port.is_empty()
+                && port.len() <= 5
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|p| p > 0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +264,22 @@ mod tests {
             split_args(r#"--p "C:\Games\Hz""#),
             vec!["--p", r"C:\Games\Hz"]
         );
+    }
+
+    #[test]
+    fn server_addresses_are_host_or_host_port() {
+        assert!(valid_server_address("play.example.org"));
+        assert!(valid_server_address("localhost:25565"));
+        assert!(valid_server_address("my_server.ely.by:1"));
+        assert!(!valid_server_address(""));
+        assert!(!valid_server_address("host/path"));
+        assert!(!valid_server_address("host name"));
+        assert!(!valid_server_address("host:0"));
+        assert!(!valid_server_address("host:65536"));
+        assert!(!valid_server_address("host:"));
+        assert!(!valid_server_address(":25565"));
+        assert!(!valid_server_address("a..b"));
+        assert!(!valid_server_address("user@host"));
+        assert!(!valid_server_address("host:abc"));
     }
 }

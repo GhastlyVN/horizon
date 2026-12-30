@@ -813,7 +813,7 @@ impl App {
                 ui.set_width(430.0);
                 ui.label(
                     RichText::new("Đăng nhập Ely.by")
-                        .font(FontFamily::Name("Bold".into()))
+                        .family(FontFamily::Name("Bold".into()))
                         .size(20.0),
                 );
                 ui.add_space(8.0);
@@ -910,7 +910,7 @@ impl App {
                     ui.set_width(460.0);
                     ui.label(
                         RichText::new(title)
-                            .font(FontFamily::Name("Bold".into()))
+                            .family(FontFamily::Name("Bold".into()))
                             .size(20.0),
                     );
                     ui.add_space(10.0);
@@ -1021,7 +1021,7 @@ impl App {
                         ui.set_width(400.0);
                         ui.label(
                             RichText::new("Xóa instance?")
-                                .font(FontFamily::Name("Bold".into()))
+                                .family(FontFamily::Name("Bold".into()))
                                 .size(20.0),
                         );
                         ui.add_space(8.0);
@@ -1060,7 +1060,7 @@ impl App {
                         ui.set_width(400.0);
                         ui.label(
                             RichText::new("Xóa phiên bản?")
-                                .font(FontFamily::Name("Bold".into()))
+                                .family(FontFamily::Name("Bold".into()))
                                 .size(20.0),
                         );
                         ui.add_space(8.0);
