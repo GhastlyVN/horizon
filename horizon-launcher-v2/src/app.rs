@@ -1045,7 +1045,7 @@ impl App {
                     open = false;
                 }
                 if confirm {
-                    self.delete_instance(id);
+                    self.delete_instance(id.clone());
                     open = false;
                 }
                 if open {
@@ -1084,7 +1084,7 @@ impl App {
                     open = false;
                 }
                 if confirm {
-                    self.remove_version_job(ctx, id);
+                    self.remove_version_job(ctx, id.clone());
                     open = false;
                 }
                 if open {
