@@ -374,9 +374,15 @@ mod tests {
         (signing, B64.encode(key))
     }
 
+    fn release_key() -> (SigningKey, String) {
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let key = B64.encode(signing.verifying_key().as_bytes());
+        (signing, key)
+    }
+
     #[test]
     fn signed_checksum_accepts_good_signature_and_rejects_tampering() {
-        let (signing, key) = sample_key();
+        let (signing, key) = release_key();
         let digest = "ab".repeat(32);
         let sums = format!("aabbcc  foo.zip\n{digest}  horizon-windows-x64.zip\n").into_bytes();
         let mut message = b"horizon release elyby-nightly\n".to_vec();
@@ -419,7 +425,7 @@ mod tests {
 
     #[test]
     fn signed_checksum_requires_valid_hex() {
-        let (signing, key) = sample_key();
+        let (signing, key) = release_key();
         let sums = b"nothex  horizon-windows-x64.zip\n";
         let mut message = b"horizon release tag\n".to_vec();
         message.extend_from_slice(sums);

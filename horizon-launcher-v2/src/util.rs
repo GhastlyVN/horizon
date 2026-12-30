@@ -63,18 +63,35 @@ pub fn format_datetime(unix_secs: u64) -> String {
     )
 }
 
-/// A conservative folder id from a display name. Non-ASCII letters are dropped,
-/// so callers should fall back to a numbered "instance" when the slug is empty.
+/// A conservative folder id from a display name. Vietnamese letters fold to ASCII;
+/// other non-ASCII letters are dropped, so callers should fall back to "instance" when empty.
 pub fn slugify(name: &str, max_len: usize) -> String {
     let mut out = String::new();
     let mut dash = false;
     for c in name.chars() {
-        if c.is_ascii_alphanumeric() {
+        let lower = c.to_lowercase().next().unwrap_or(c);
+        let folded = match lower {
+            'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
+            | 'ặ' | 'ẳ' | 'ẵ' => Some('a'),
+            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => {
+                Some('e')
+            }
+            'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => Some('i'),
+            'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ợ' | 'ở' | 'ỡ' => Some('o'),
+            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => {
+                Some('u')
+            }
+            'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => Some('y'),
+            'đ' => Some('d'),
+            _ => lower.is_ascii_alphanumeric().then_some(lower),
+        };
+        if let Some(ch) = folded {
             if dash && !out.is_empty() {
                 out.push('-');
             }
             dash = false;
-            out.push(c.to_ascii_lowercase());
+            out.push(ch);
             if out.len() >= max_len {
                 break;
             }
@@ -144,8 +161,15 @@ pub fn split_args(line: &str) -> Vec<String> {
                 if c == q {
                     quote = None;
                 } else if c == '\\' && q == '"' {
-                    if let Some(next) = chars.next() {
-                        cur.push(next);
+                    // Only quote, backslash and whitespace are escaped; Windows paths stay intact.
+                    if matches!(chars.peek(), Some('"') | Some('\\'))
+                        || chars.peek().is_some_and(|n| n.is_whitespace())
+                    {
+                        if let Some(next) = chars.next() {
+                            cur.push(next);
+                        }
+                    } else {
+                        cur.push('\\');
                     }
                 } else {
                     cur.push(c);
@@ -157,9 +181,15 @@ pub fn split_args(line: &str) -> Vec<String> {
                     has_word = true;
                 }
                 '\\' => {
-                    if let Some(next) = chars.next() {
-                        cur.push(next);
-                        has_word = true;
+                    has_word = true;
+                    if matches!(chars.peek(), Some('"') | Some('\'') | Some('\\'))
+                        || chars.peek().is_some_and(|n| n.is_whitespace())
+                    {
+                        if let Some(next) = chars.next() {
+                            cur.push(next);
+                        }
+                    } else {
+                        cur.push('\\');
                     }
                 }
                 c if c.is_whitespace() => {
@@ -240,13 +270,15 @@ mod tests {
         assert_eq!(slugify("My Cool Pack!", 24), "my-cool-pack");
         assert_eq!(slugify("  ---  ", 24), "");
         assert_eq!(slugify("a--b", 24), "a-b");
+        assert_eq!(slugify("Khác Đặc Biệt!", 24), "khac-dac-biet");
     }
 
     #[test]
     fn unique_ids_skip_taken_and_default() {
         let taken = vec!["default".to_string(), "pack".to_string()];
         assert_eq!(unique_instance_id("Pack", &taken), "pack-2");
-        assert_eq!(unique_instance_id("Khác", &taken), "instance");
+        assert_eq!(unique_instance_id("Khác", &taken), "khac");
+        assert_eq!(unique_instance_id("中文", &taken), "instance");
         assert_eq!(
             unique_instance_id("Khác", &["instance".into()]),
             "instance-2"
@@ -263,6 +295,10 @@ mod tests {
         assert_eq!(
             split_args(r#"--p "C:\Games\Hz""#),
             vec!["--p", r"C:\Games\Hz"]
+        );
+        assert_eq!(
+            split_args(r"--p C:\Games\Hz --q a\ b"),
+            vec!["--p", r"C:\Games\Hz", "--q", "a b"]
         );
     }
 
