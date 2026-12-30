@@ -115,7 +115,7 @@ pub fn resolve_client_id(
         .or_else(|| env.map(str::trim).filter(|v| !v.is_empty()))
         .or_else(|| {
             let b = built_in.trim();
-            (!b.is_empty()).then(|| b.to_owned())
+            (!b.is_empty()).then_some(b)
         })
         .map(str::to_owned)
 }

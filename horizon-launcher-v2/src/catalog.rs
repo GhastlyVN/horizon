@@ -46,7 +46,7 @@ pub fn kind_key(kind: ContentKind) -> &'static str {
     }
 }
 
-fn parse_catalog(bytes: &[u8]) -> Result<Vec<Project>, String> {
+fn parse_catalog(bytes: &[u8]) -> Result<(Vec<Project>, Vec<Revoked>), String> {
     let index: CatalogIndex = serde_json::from_slice(bytes)
         .map_err(|e| format!("Danh mục nội dung không hợp lệ: {e}"))?;
     if index.schema > 1 {
@@ -64,26 +64,30 @@ fn parse_catalog(bytes: &[u8]) -> Result<Vec<Project>, String> {
             .cmp(&a.downloads)
             .then_with(|| a.name.cmp(&b.name))
     });
-    Ok(projects)
+    Ok((projects, index.revoked))
 }
 
-/// Loads the registry index (with an offline cache fallback). Returns (projects, from_cache).
-pub fn load_catalog(agent: &ureq::Agent, base: &Path) -> Result<(Vec<Project>, bool), String> {
+/// Loads the registry index (with an offline cache fallback).
+/// Returns (projects, revoked, from_cache).
+pub fn load_catalog(
+    agent: &ureq::Agent,
+    base: &Path,
+) -> Result<(Vec<Project>, Vec<Revoked>, bool), String> {
     let cache = store::catalog_cache_path(base);
     match net::fetch_bytes(agent, CATALOG_URL, 32 * 1024 * 1024)
-        .and_then(|bytes| parse_catalog(&bytes).map(|projects| (bytes, projects)))
+        .and_then(|bytes| parse_catalog(&bytes).map(|parsed| (bytes, parsed)))
     {
-        Ok((bytes, projects)) => {
+        Ok((bytes, (projects, revoked))) => {
             let _ = store::write_atomic(&cache, &bytes);
-            Ok((projects, false))
+            Ok((projects, revoked, false))
         }
         Err(error) => {
             let cached = fs::read(&cache)
                 .ok()
                 .and_then(|bytes| parse_catalog(&bytes).ok())
-                .filter(|list| !list.is_empty());
+                .filter(|(list, _)| !list.is_empty());
             match cached {
-                Some(projects) => Ok((projects, true)),
+                Some((projects, revoked)) => Ok((projects, revoked, true)),
                 None => Err(error),
             }
         }
@@ -640,7 +644,7 @@ mod tests {
           {"id":"c","kind":"datapack","versions":[{"version":"1","file":{"name":"c.zip"}}]},
           {"id":"bad/id","kind":"mod","versions":[{"version":"1","file":{"name":"x.hmod"}}]}
         ]}"#;
-        let projects = parse_catalog(old).unwrap();
+        let (projects, _) = parse_catalog(old).unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].id, "a");
         let newer = br#"{"schema":2,"projects":[]}"#;

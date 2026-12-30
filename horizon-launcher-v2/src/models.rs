@@ -128,7 +128,7 @@ pub struct Account {
     pub expires_at: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseInfo {
     pub id: String,
     pub label: String,
@@ -314,6 +314,7 @@ pub enum Outcome {
     },
     CatalogLoaded {
         projects: Vec<Project>,
+        revoked: Vec<Revoked>,
         total: usize,
         from_cache: bool,
     },
