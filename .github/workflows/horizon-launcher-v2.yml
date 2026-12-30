@@ -1,0 +1,36 @@
+name: horizon-launcher-v2 (experimental)
+
+on:
+  push:
+    branches: ["experiment/launcher-v2"]
+    paths: ["horizon-launcher-v2/**", ".github/workflows/horizon-launcher-v2.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: horizon-launcher-v2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: horizon-launcher-v2 -> target
+      - run: cargo fmt --check
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: horizon-launcher-v2-windows
+          path: horizon-launcher-v2/target/release/horizon-launcher-v2.exe
+          if-no-files-found: error
